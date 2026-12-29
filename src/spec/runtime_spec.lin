@@ -528,6 +528,9 @@ def OciConfig {
 
 /// Parses an OCI Runtime Spec `config.json` document using `std.json`.
 pub fun ParseOciConfig(jsonStr: String) -> OciConfig ! OciError {
+	if jsonStr.Len() > MAX_SPEC_JSON_BYTES {
+		return .Err(NewOciError(.LimitExceeded, "oci.spec: config JSON exceeds maximum allowed size"))
+	}
 	let doc = match json.Parse(jsonStr) {
 		.Ok(v) => v
 		.Err(e) => return .Err(NewOciError(.InvalidSpec, "oci.spec: invalid config JSON: " + e.ToString()))
@@ -813,6 +816,9 @@ def ContainerState {
 
 /// Parses an OCI Runtime Spec `ContainerState` JSON payload via `std.json`.
 pub fun ParseContainerState(jsonStr: String) -> ContainerState ! OciError {
+	if jsonStr.Len() > MAX_SPEC_JSON_BYTES {
+		return .Err(NewOciError(.LimitExceeded, "oci.spec: state JSON exceeds maximum allowed size"))
+	}
 	let doc = match json.Parse(jsonStr) {
 		.Ok(v) => v
 		.Err(e) => return .Err(NewOciError(.InvalidSpec, "oci.spec: invalid state JSON: " + e.ToString()))

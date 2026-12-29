@@ -3,6 +3,10 @@
 
 import std.json
 
+const MAX_SPEC_JSON_BYTES: I64 = 4 * 1024 * 1024
+const MAX_MANIFEST_LAYERS: I64 = 1024
+const MAX_INDEX_MANIFESTS: I64 = 1024
+
 /// OCI Image Index media type.
 pub const MEDIA_TYPE_IMAGE_INDEX: String = "application/vnd.oci.image.index.v1+json"
 
@@ -218,6 +222,9 @@ def ImageIndex {
 
 /// Parses an OCI `Descriptor` JSON document.
 pub fun ParseDescriptor(jsonStr: String) -> Descriptor ! OciError {
+	if jsonStr.Len() > MAX_SPEC_JSON_BYTES {
+		return .Err(NewOciError(.LimitExceeded, "oci.spec: descriptor JSON exceeds maximum allowed size"))
+	}
 	let doc = match json.Parse(jsonStr) {
 		.Ok(v) => v
 		.Err(e) => return .Err(NewOciError(.InvalidSpec, "oci.spec: invalid descriptor JSON: " + e.ToString()))
@@ -227,6 +234,9 @@ pub fun ParseDescriptor(jsonStr: String) -> Descriptor ! OciError {
 
 /// Parses and validates an OCI `ImageManifest` (`schemaVersion == 2`).
 pub fun ParseImageManifest(jsonStr: String) -> ImageManifest ! OciError {
+	if jsonStr.Len() > MAX_SPEC_JSON_BYTES {
+		return .Err(NewOciError(.LimitExceeded, "oci.spec: manifest JSON exceeds maximum allowed size"))
+	}
 	let doc = match json.Parse(jsonStr) {
 		.Ok(v) => v
 		.Err(e) => return .Err(NewOciError(.InvalidSpec, "oci.spec: invalid manifest JSON: " + e.ToString()))
@@ -244,6 +254,9 @@ pub fun ParseImageManifest(jsonStr: String) -> ImageManifest ! OciError {
 	let layerVals = match doc.GetArr("layers") {
 		.Some(arr) => arr
 		.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: manifest missing 'layers' array"))
+	}
+	if layerVals.Len() > MAX_MANIFEST_LAYERS {
+		return .Err(NewOciError(.LimitExceeded, "oci.spec: manifest layer count exceeds maximum limit"))
 	}
 	let layers = List[Descriptor].WithCapacity(layerVals.Len())
 	var i: I64 = 0
@@ -263,6 +276,9 @@ pub fun ParseImageManifest(jsonStr: String) -> ImageManifest ! OciError {
 
 /// Parses and validates an OCI `ImageIndex` (`schemaVersion == 2`).
 pub fun ParseImageIndex(jsonStr: String) -> ImageIndex ! OciError {
+	if jsonStr.Len() > MAX_SPEC_JSON_BYTES {
+		return .Err(NewOciError(.LimitExceeded, "oci.spec: image index JSON exceeds maximum allowed size"))
+	}
 	let doc = match json.Parse(jsonStr) {
 		.Ok(v) => v
 		.Err(e) => return .Err(NewOciError(.InvalidSpec, "oci.spec: invalid index JSON: " + e.ToString()))
@@ -275,6 +291,9 @@ pub fun ParseImageIndex(jsonStr: String) -> ImageIndex ! OciError {
 	let mVals = match doc.GetArr("manifests") {
 		.Some(arr) => arr
 		.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: image index missing 'manifests' array"))
+	}
+	if mVals.Len() > MAX_INDEX_MANIFESTS {
+		return .Err(NewOciError(.LimitExceeded, "oci.spec: image index manifest count exceeds maximum limit"))
 	}
 	let manifests = List[Descriptor].WithCapacity(mVals.Len())
 	var i: I64 = 0

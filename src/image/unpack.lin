@@ -736,7 +736,7 @@ def UnpackedRootfs {
 						})
 					}
 				}
-			} else {
+			} else if entry.kind == .Symlink {
 				// Symlink
 				match self.entries.Get(norm) {
 					.Some(old) => {
@@ -758,6 +758,8 @@ def UnpackedRootfs {
 					linkTarget: entry.linkname
 					data: []
 				})
+			} else {
+				return .Err(spec.NewOciError(.InvalidArchive, "oci.image: unsupported tar entry kind: " + norm))
 			}
 
 			applied += 1
@@ -781,6 +783,9 @@ def UnpackedRootfs {
 		blob: List[U8],
 		limits: UnpackLimits,
 	) -> LayerUnpackStats ! spec.OciError {
+		if limits.maxLayerCompressedBytes > 0 && desc.size > limits.maxLayerCompressedBytes {
+			return .Err(spec.NewOciError(.LimitExceeded, "oci.image: layer descriptor size exceeds maxLayerCompressedBytes"))
+		}
 		try desc.VerifyBlob(blob.AsSlice())
 		self.ApplyLayerBytes(blob, desc.mediaType, limits)
 	}
@@ -792,6 +797,12 @@ pub fun UnpackManifest[S](
 	source: S,
 	limits: UnpackLimits,
 ) -> UnpackedRootfs ! spec.OciError where S: BlobSource {
+	if manifest.layers.Len() > 1024 {
+		return .Err(spec.NewOciError(.LimitExceeded, "oci.image: manifest layer count exceeds safety limit"))
+	}
+	if limits.maxFileSize > 0 && manifest.config.size > limits.maxFileSize {
+		return .Err(spec.NewOciError(.LimitExceeded, "oci.image: config descriptor size exceeds maxFileSize"))
+	}
 	// Verify image config blob exists and matches manifest.config descriptor.
 	let cfgBlob = try source.FetchBlob(manifest.config.digest)
 	try manifest.config.VerifyBlob(cfgBlob.AsSlice())
@@ -800,6 +811,9 @@ pub fun UnpackManifest[S](
 	var i: I64 = 0
 	for i < manifest.layers.Len() {
 		let layerDesc = manifest.layers[i]
+		if limits.maxLayerCompressedBytes > 0 && layerDesc.size > limits.maxLayerCompressedBytes {
+			return .Err(spec.NewOciError(.LimitExceeded, "oci.image: layer descriptor size exceeds maxLayerCompressedBytes"))
+		}
 		let layerBlob = try source.FetchBlob(layerDesc.digest)
 		_ = try rootfs.ApplyVerifiedLayer(layerDesc, layerBlob, limits)
 		i += 1

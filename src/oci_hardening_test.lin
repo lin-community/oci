@@ -1,0 +1,153 @@
+//! Security hardening tests for `oci`: manifest/spec size limits, cross-layer symlink-pivot
+//! rejection, digest/descriptor verification, and concurrent `--race` unpacking.
+
+@file:When(BuildTarget.IS_TEST)
+
+import oci.image as oci_image
+import std.testing
+import tar
+
+@Test
+fun TestManifestConfigAndStateSizeLimitsFailClosed(t: ^testing.Test) {
+	// Build a >4 MiB JSON string to verify fail-closed rejection before JSON parsing.
+	let sb = StringBuilder.WithCapacity(4 * 1024 * 1024 + 64)
+	sb.Append(#"{"padding":""#)
+	var i: I64 = 0
+	for i < 4 * 1024 * 1024 + 16 {
+		sb.AppendByte(b'a')
+		i += 1
+	}
+	sb.Append("\"}")
+	let hugeJson = sb.Build()
+
+	let eMan = t.AssertErr(ParseImageManifest(hugeJson))
+	t.Equal(eMan.kind, OciErrorKind.LimitExceeded)
+
+	let eIdx = t.AssertErr(ParseImageIndex(hugeJson))
+	t.Equal(eIdx.kind, OciErrorKind.LimitExceeded)
+
+	let eCfg = t.AssertErr(ParseOciConfig(hugeJson))
+	t.Equal(eCfg.kind, OciErrorKind.LimitExceeded)
+
+	let eSt = t.AssertErr(ParseContainerState(hugeJson))
+	t.Equal(eSt.kind, OciErrorKind.LimitExceeded)
+
+	// Manifest with >1024 layers rejected fail-closed.
+	let cfgDesc = Descriptor.FromBlob(MEDIA_TYPE_IMAGE_CONFIG, b"{}")
+	let layerDesc = Descriptor.FromBlob(MEDIA_TYPE_LAYER_TAR, b"x")
+	let lsb = StringBuilder.WithCapacity(1025 * 140)
+	lsb.Append(#"{"schemaVersion":2,"config":"#)
+	lsb.Append(cfgDesc.ToJson())
+	lsb.Append(#","layers":["#)
+	let ldJson = layerDesc.ToJson()
+	i = 0
+	for i < 1025 {
+		if i > 0 {
+			lsb.AppendByte(b',')
+		}
+		lsb.Append(ldJson)
+		i += 1
+	}
+	lsb.Append("]}")
+	let eTooManyLayers = t.AssertErr(ParseImageManifest(lsb.Build()))
+	t.Equal(eTooManyLayers.kind, OciErrorKind.LimitExceeded)
+}
+
+@Test
+fun TestCrossLayerSymlinkPivotAndPathTraversalEdges(t: ^testing.Test) {
+	let limits = UnpackLimits.Default()
+
+	// Cross-layer symlink-ancestor pivot: layer 1 creates `opt -> real`, layer 2 writes `opt/pwned`.
+	let l1 = t.AssertOk(PackLayerRaw([tar.Entry.Dir("real"), tar.Entry.Symlink("opt", "real")]))
+	let l2 = t.AssertOk(PackLayerRaw([tar.Entry.File("opt/pwned.txt", "escape")]))
+	var rf = UnpackedRootfs.New()
+	_ = t.AssertOk(rf.ApplyLayerBytes(l1, MEDIA_TYPE_LAYER_TAR, limits))
+	let ePivot = t.AssertErr(rf.ApplyLayerBytes(l2, MEDIA_TYPE_LAYER_TAR, limits))
+	t.Equal(ePivot.kind, OciErrorKind.SymlinkEscape)
+
+	// `./../escape` traversal rejected even with leading `./`.
+	let dotSlip = t.AssertOk(PackLayerRaw([tar.Entry.File("./../escape.txt", "x")]))
+	var rfDot = UnpackedRootfs.New()
+	let eDot = t.AssertErr(rfDot.ApplyLayerBytes(dotSlip, MEDIA_TYPE_LAYER_TAR, limits))
+	t.Equal(eDot.kind, OciErrorKind.PathTraversal)
+
+	// Regular file with trailing `/` rejected.
+	let slashFile = t.AssertOk(PackLayerRaw([tar.Entry.File("badfile/", "x")]))
+	var rfSlash = UnpackedRootfs.New()
+	let eSlash = t.AssertErr(rfSlash.ApplyLayerBytes(slashFile, MEDIA_TYPE_LAYER_TAR, limits))
+	t.Equal(eSlash.kind, OciErrorKind.PathTraversal)
+
+	// Descriptor with mismatched size fails closed before decompression.
+	let validGz = t.AssertOk(PackLayerGzip([tar.Entry.File("ok.txt", "hello")]))
+	var badSizeDesc = Descriptor.FromBlob(MEDIA_TYPE_LAYER_TAR_GZIP, validGz.AsSlice())
+	badSizeDesc.size = badSizeDesc.size + 1
+	var rfSize = UnpackedRootfs.New()
+	let eSize = t.AssertErr(rfSize.ApplyVerifiedLayer(badSizeDesc, validGz, limits))
+	t.Equal(eSize.kind, OciErrorKind.DigestMismatch)
+
+	// UnpackManifest enforces descriptor size limit before fetching/decompressing.
+	var store = BlobStore.New()
+	let cfgD = store.Put(MEDIA_TYPE_IMAGE_CONFIG, b"{\"os\":\"linux\",\"architecture\":\"arm64\"}")
+	let layerD = store.Put(MEDIA_TYPE_LAYER_TAR_GZIP, validGz.AsSlice())
+	let manifest = ImageManifest{
+		schemaVersion: 2
+		mediaType: MEDIA_TYPE_IMAGE_MANIFEST
+		config: cfgD
+		layers: [layerD]
+		annotations: [:]
+	}
+	var tight = UnpackLimits.Default()
+	tight.maxLayerCompressedBytes = 8
+	let eTight = t.AssertErr(oci_image.UnpackManifest[BlobStore](manifest, store, tight))
+	t.Equal(eTight.kind, OciErrorKind.LimitExceeded)
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentOciUnpackAndVerifyRace(t: ^testing.Test) {
+	let l1 = t.AssertOk(PackLayerGzip([tar.Entry.Dir("etc"), tar.Entry.File("etc/conf", "v1"), tar.Entry.File("etc/drop", "old")]))
+	let l2 = t.AssertOk(PackLayerZstd([tar.Entry.File("etc/.wh.drop", ""), tar.Entry.File("etc/conf", "v2")]))
+	var store = BlobStore.New()
+	let cfgD = store.Put(MEDIA_TYPE_IMAGE_CONFIG, b"{\"os\":\"linux\"}")
+	let d1 = store.Put(MEDIA_TYPE_LAYER_TAR_GZIP, l1.AsSlice())
+	let d2 = store.Put(MEDIA_TYPE_LAYER_TAR_ZSTD, l2.AsSlice())
+	let manifest = ImageManifest{
+		schemaVersion: 2
+		mediaType: MEDIA_TYPE_IMAGE_MANIFEST
+		config: cfgD
+		layers: [d1, d2]
+		annotations: [:]
+	}
+
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let tk = spawn {
+			var ok = true
+			var it: I64 = 0
+			for it < 8 {
+				match oci_image.UnpackManifest[BlobStore](manifest, store, UnpackLimits.Default()) {
+					.Ok(rf) => {
+						if rf.HasPath("etc/drop") || !rf.HasPath("etc/conf") {
+							ok = false
+							break
+						}
+					}
+					.Err(_) => {
+						ok = false
+						break
+					}
+				}
+				it += 1
+			}
+			ok
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	var wi: I64 = 0
+	for wi < tasks.Len() {
+		t.Assert(tasks[wi].Join(), "concurrent OCI unpack worker must succeed")
+		wi += 1
+	}
+}
