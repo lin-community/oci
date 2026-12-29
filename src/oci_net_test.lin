@@ -1,6 +1,6 @@
 @file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
 
-import oci_runtime.image as oci_image
+import oci.image as oci_image
 import s3
 import std.testing
 

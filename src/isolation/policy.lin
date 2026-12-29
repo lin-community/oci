@@ -1,7 +1,7 @@
 //! OCI container isolation & security policy validator (capabilities, seccomp, cgroups,
 //! rlimits, Linux namespaces, mount hygiene, and read-only rootfs guard).
 
-import oci_runtime.spec
+import oci.spec
 
 /// Configurable container security & resource isolation policy.
 pub struct IsolationPolicy {

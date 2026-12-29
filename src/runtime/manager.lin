@@ -3,8 +3,8 @@
 
 import fs_bare
 import net_bare
-import oci_runtime.isolation
-import oci_runtime.spec
+import oci.isolation
+import oci.spec
 import vmm.backend as vmm_backend
 import vmm.machine as vmm_machine
 import vmm.virtio as vmm_virtio

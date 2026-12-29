@@ -5,7 +5,7 @@
 
 @file:When(BuildTarget.HAS_NET)
 
-import oci_runtime.spec
+import oci.spec
 import s3
 
 /// S3-backed OCI content-addressable blob source that enforces strict SHA-256 verification

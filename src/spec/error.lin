@@ -1,4 +1,4 @@
-//! Structured error taxonomy shared across all `oci-runtime` layers.
+//! Structured error taxonomy shared across all `oci` layers.
 
 /// Categorized error kinds for `OciError`.
 pub enum OciErrorKind {
@@ -65,7 +65,7 @@ def OciErrorKind: Eq, ToString {
 	}
 }
 
-/// Structured error returned by all fallible `oci-runtime` operations.
+/// Structured error returned by all fallible `oci` operations.
 pub struct OciError {
 	pub kind: OciErrorKind
 	pub message: String

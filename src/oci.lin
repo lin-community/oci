@@ -1,21 +1,21 @@
-//! `oci_runtime` root facade re-exporting the pure-Lin OCI / microVM container runtime
+//! `oci` root facade re-exporting the pure-Lin OCI / microVM container runtime
 //! and image unpacker layers.
 //!
 //! Strict layered acyclic DAG (`0` import cycles):
-//! - Layer 0 `oci_runtime.spec`: OCI Runtime Spec v1.0/1.2 (`OciConfig`, `ContainerState`) &
+//! - Layer 0 `oci.spec`: OCI Runtime Spec v1.0/1.2 (`OciConfig`, `ContainerState`) &
 //!   OCI Image Spec (`ImageIndex`, `ImageManifest`, `Descriptor`, constant-time `sha256:` `Digest`).
-//! - Layer 1 `oci_runtime.image`: Content-addressable `BlobStore`, `S3BlobSourceConfig` /
+//! - Layer 1 `oci.image`: Content-addressable `BlobStore`, `S3BlobSourceConfig` /
 //!   `S3RegistryBlobSource` (`s3`), and multi-layer unpacker (`tar` + `gzip` + `zstd-pure`) with
 //!   OCI whiteouts (`.wh.*`, `.wh..wh..opq`) and strict anti-tar-slip/symlink/bomb guards.
-//! - Layer 1 `oci_runtime.isolation`: Default-deny capability, seccomp, namespace, mount,
+//! - Layer 1 `oci.isolation`: Default-deny capability, seccomp, namespace, mount,
 //!   rlimit, cgroup resource, and read-only rootfs policy validator.
-//! - Layer 2 `oci_runtime.runtime`: `ContainerManager[B, D, N]` (`Create`/`Start`/`Step`/`State`/
+//! - Layer 2 `oci.runtime`: `ContainerManager[B, D, N]` (`Create`/`Start`/`Step`/`State`/
 //!   `Kill`/`Delete`/`List`) backed by `vmm.MicroVm`, `fs-bare` rootfs disk, and `net-bare` NIC.
 
-import oci_runtime.image as oci_image
-import oci_runtime.isolation as oci_isolation
-import oci_runtime.runtime as oci_runtime_rt
-import oci_runtime.spec as oci_spec
+import oci.image as oci_image
+import oci.isolation as oci_isolation
+import oci.runtime as oci_rt
+import oci.spec as oci_spec
 import tar
 
 // --- Layer 0: spec ---
@@ -124,20 +124,20 @@ pub fun ValidateIsolation(cfg: OciConfig, policy: IsolationPolicy) -> IsolationR
 }
 
 // --- Layer 2: runtime ---
-pub const SIGNAL_SIGHUP: I32 = oci_runtime_rt.SIGNAL_SIGHUP
-pub const SIGNAL_SIGINT: I32 = oci_runtime_rt.SIGNAL_SIGINT
-pub const SIGNAL_SIGKILL: I32 = oci_runtime_rt.SIGNAL_SIGKILL
-pub const SIGNAL_SIGTERM: I32 = oci_runtime_rt.SIGNAL_SIGTERM
-pub const DEFAULT_ROOTFS_BLOCKS: I64 = oci_runtime_rt.DEFAULT_ROOTFS_BLOCKS
+pub const SIGNAL_SIGHUP: I32 = oci_rt.SIGNAL_SIGHUP
+pub const SIGNAL_SIGINT: I32 = oci_rt.SIGNAL_SIGINT
+pub const SIGNAL_SIGKILL: I32 = oci_rt.SIGNAL_SIGKILL
+pub const SIGNAL_SIGTERM: I32 = oci_rt.SIGNAL_SIGTERM
+pub const DEFAULT_ROOTFS_BLOCKS: I64 = oci_rt.DEFAULT_ROOTFS_BLOCKS
 
-pub type RootfsDisk = oci_runtime_rt.RootfsDisk
-pub type ContainerCreateOptions = oci_runtime_rt.ContainerCreateOptions
-pub type ContainerRunResult = oci_runtime_rt.ContainerRunResult
+pub type RootfsDisk = oci_rt.RootfsDisk
+pub type ContainerCreateOptions = oci_rt.ContainerCreateOptions
+pub type ContainerRunResult = oci_rt.ContainerRunResult
 
 pub fun MaterializeRootfsToFsBare(rootfs: UnpackedRootfs, blockCount: I64) -> RootfsDisk ! OciError {
-	oci_runtime_rt.MaterializeRootfsToFsBare(rootfs, blockCount)
+	oci_rt.MaterializeRootfsToFsBare(rootfs, blockCount)
 }
 
 pub fun ReadRootfsDiskFile(disk: RootfsDisk, absPath: String) -> List[U8] ! OciError {
-	oci_runtime_rt.ReadRootfsDiskFile(disk, absPath)
+	oci_rt.ReadRootfsDiskFile(disk, absPath)
 }

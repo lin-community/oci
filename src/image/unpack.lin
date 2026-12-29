@@ -2,7 +2,7 @@
 //! anti-symlink-escape, tar/decompression-bomb caps, and OCI whiteout (`.wh.*`, `.wh..wh..opq`) support.
 
 import gzip
-import oci_runtime.spec
+import oci.spec
 import tar
 import zstd_pure
 

@@ -1,11 +1,11 @@
-//! Bridges unpacked OCI rootfs trees (`oci_runtime.image.UnpackedRootfs`) onto a formatted
+//! Bridges unpacked OCI rootfs trees (`oci.image.UnpackedRootfs`) onto a formatted
 //! `fs-bare` COW block device (`fs_bare.MemoryBlockDevice`) and provides `net-bare` virtual NIC
 //! and minimal ELF64 init-image helpers for `vmm.MicroVm`.
 
 import fs_bare
 import net_bare
-import oci_runtime.image
-import oci_runtime.spec
+import oci.image
+import oci.spec
 import vmm
 import vmm.backend as vmm_backend
 import vmm.virtio as vmm_virtio

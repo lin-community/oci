@@ -1,6 +1,6 @@
 //! Content-addressable OCI blob store and cross-target S3 registry-mirror addressing/presigning.
 
-import oci_runtime.spec
+import oci.spec
 import s3
 
 /// Abstract content-addressable blob source (in-memory store, local cache, or S3 registry mirror).

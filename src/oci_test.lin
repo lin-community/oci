@@ -2,8 +2,8 @@
 
 import fs_bare
 import net_bare
-import oci_runtime.image as oci_image
-import oci_runtime.runtime as oci_rt
+import oci.image as oci_image
+import oci.runtime as oci_rt
 import s3
 import std.testing
 import tar
