@@ -1,7 +1,7 @@
 [package]
 name = "oci"
 version = "0.1.0"
-lin = ">=0.22.0"
+lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin lightweight OCI / microVM container runtime and image unpacker built as a layered acyclic DAG over vmm, tar, gzip, zstd-pure, s3, fs-bare, net-bare, and bytes."
 description_zh = "纯 Lin 轻量级 OCI / microVM 容器运行时与镜像解包器，基于 vmm、tar、gzip、zstd-pure、s3、fs-bare、net-bare 与 bytes 构建严格无环分层 DAG 架构。"

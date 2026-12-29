@@ -29,30 +29,30 @@ pub const MEDIA_TYPE_LAYER_TAR: String = oci_spec.MEDIA_TYPE_LAYER_TAR
 pub const MEDIA_TYPE_LAYER_TAR_GZIP: String = oci_spec.MEDIA_TYPE_LAYER_TAR_GZIP
 pub const MEDIA_TYPE_LAYER_TAR_ZSTD: String = oci_spec.MEDIA_TYPE_LAYER_TAR_ZSTD
 
-pub type OciErrorKind = oci_spec.OciErrorKind
-pub type OciError = oci_spec.OciError
-pub type Digest = oci_spec.Digest
-pub type OciRoot = oci_spec.OciRoot
-pub type OciUser = oci_spec.OciUser
-pub type OciCapabilities = oci_spec.OciCapabilities
-pub type OciRlimit = oci_spec.OciRlimit
-pub type OciProcess = oci_spec.OciProcess
-pub type OciMount = oci_spec.OciMount
-pub type OciNamespace = oci_spec.OciNamespace
-pub type OciMemoryResources = oci_spec.OciMemoryResources
-pub type OciCpuResources = oci_spec.OciCpuResources
-pub type OciPidsResources = oci_spec.OciPidsResources
-pub type OciResources = oci_spec.OciResources
-pub type OciSeccompSyscall = oci_spec.OciSeccompSyscall
-pub type OciSeccomp = oci_spec.OciSeccomp
-pub type OciLinux = oci_spec.OciLinux
-pub type OciConfig = oci_spec.OciConfig
-pub type ContainerStatus = oci_spec.ContainerStatus
-pub type ContainerState = oci_spec.ContainerState
-pub type Platform = oci_spec.Platform
-pub type Descriptor = oci_spec.Descriptor
-pub type ImageManifest = oci_spec.ImageManifest
-pub type ImageIndex = oci_spec.ImageIndex
+pub alias OciErrorKind = oci_spec.OciErrorKind
+pub alias OciError = oci_spec.OciError
+pub alias Digest = oci_spec.Digest
+pub alias OciRoot = oci_spec.OciRoot
+pub alias OciUser = oci_spec.OciUser
+pub alias OciCapabilities = oci_spec.OciCapabilities
+pub alias OciRlimit = oci_spec.OciRlimit
+pub alias OciProcess = oci_spec.OciProcess
+pub alias OciMount = oci_spec.OciMount
+pub alias OciNamespace = oci_spec.OciNamespace
+pub alias OciMemoryResources = oci_spec.OciMemoryResources
+pub alias OciCpuResources = oci_spec.OciCpuResources
+pub alias OciPidsResources = oci_spec.OciPidsResources
+pub alias OciResources = oci_spec.OciResources
+pub alias OciSeccompSyscall = oci_spec.OciSeccompSyscall
+pub alias OciSeccomp = oci_spec.OciSeccomp
+pub alias OciLinux = oci_spec.OciLinux
+pub alias OciConfig = oci_spec.OciConfig
+pub alias ContainerStatus = oci_spec.ContainerStatus
+pub alias ContainerState = oci_spec.ContainerState
+pub alias Platform = oci_spec.Platform
+pub alias Descriptor = oci_spec.Descriptor
+pub alias ImageManifest = oci_spec.ImageManifest
+pub alias ImageIndex = oci_spec.ImageIndex
 
 pub fun NewOciError(kind: OciErrorKind, message: String) -> OciError {
 	oci_spec.NewOciError(kind, message)
@@ -94,14 +94,14 @@ pub fun ParseImageIndex(jsonStr: String) -> ImageIndex ! OciError {
 pub const WHITEOUT_PREFIX: String = oci_image.WHITEOUT_PREFIX
 pub const WHITEOUT_OPAQUE: String = oci_image.WHITEOUT_OPAQUE
 
-pub type BlobStore = oci_image.BlobStore
-pub type S3BlobSourceConfig = oci_image.S3BlobSourceConfig
-pub type LayerCompression = oci_image.LayerCompression
-pub type UnpackLimits = oci_image.UnpackLimits
-pub type UnpackedEntryKind = oci_image.UnpackedEntryKind
-pub type UnpackedEntry = oci_image.UnpackedEntry
-pub type LayerUnpackStats = oci_image.LayerUnpackStats
-pub type UnpackedRootfs = oci_image.UnpackedRootfs
+pub alias BlobStore = oci_image.BlobStore
+pub alias S3BlobSourceConfig = oci_image.S3BlobSourceConfig
+pub alias LayerCompression = oci_image.LayerCompression
+pub alias UnpackLimits = oci_image.UnpackLimits
+pub alias UnpackedEntryKind = oci_image.UnpackedEntryKind
+pub alias UnpackedEntry = oci_image.UnpackedEntry
+pub alias LayerUnpackStats = oci_image.LayerUnpackStats
+pub alias UnpackedRootfs = oci_image.UnpackedRootfs
 
 pub fun PackLayerRaw(entries: List[tar.Entry]) -> List[U8] ! OciError {
 	oci_image.PackLayerRaw(entries)
@@ -116,8 +116,8 @@ pub fun PackLayerZstd(entries: List[tar.Entry]) -> List[U8] ! OciError {
 }
 
 // --- Layer 1: isolation ---
-pub type IsolationPolicy = oci_isolation.IsolationPolicy
-pub type IsolationReport = oci_isolation.IsolationReport
+pub alias IsolationPolicy = oci_isolation.IsolationPolicy
+pub alias IsolationReport = oci_isolation.IsolationReport
 
 pub fun ValidateIsolation(cfg: OciConfig, policy: IsolationPolicy) -> IsolationReport ! OciError {
 	oci_isolation.ValidateIsolation(cfg, policy)
@@ -130,9 +130,9 @@ pub const SIGNAL_SIGKILL: I32 = oci_rt.SIGNAL_SIGKILL
 pub const SIGNAL_SIGTERM: I32 = oci_rt.SIGNAL_SIGTERM
 pub const DEFAULT_ROOTFS_BLOCKS: I64 = oci_rt.DEFAULT_ROOTFS_BLOCKS
 
-pub type RootfsDisk = oci_rt.RootfsDisk
-pub type ContainerCreateOptions = oci_rt.ContainerCreateOptions
-pub type ContainerRunResult = oci_rt.ContainerRunResult
+pub alias RootfsDisk = oci_rt.RootfsDisk
+pub alias ContainerCreateOptions = oci_rt.ContainerCreateOptions
+pub alias ContainerRunResult = oci_rt.ContainerRunResult
 
 pub fun MaterializeRootfsToFsBare(rootfs: UnpackedRootfs, blockCount: I64) -> RootfsDisk ! OciError {
 	oci_rt.MaterializeRootfsToFsBare(rootfs, blockCount)
