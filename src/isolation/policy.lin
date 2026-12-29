@@ -1,0 +1,280 @@
+//! OCI container isolation & security policy validator (capabilities, seccomp, cgroups,
+//! rlimits, Linux namespaces, mount hygiene, and read-only rootfs guard).
+
+import oci_runtime.spec
+
+/// Configurable container security & resource isolation policy.
+pub struct IsolationPolicy {
+	pub requireReadOnlyRootfs: Bool
+	pub requireNoNewPrivileges: Bool
+	pub requireSeccomp: Bool
+	pub requireNonRootUser: Bool
+	pub allowHostNamespaces: Bool
+	pub requiredNamespaces: List[String]
+	pub deniedCapabilities: List[String]
+	pub allowedCapabilities: List[String]
+	pub enforceCapabilityAllowlist: Bool
+	pub deniedSyscalls: List[String]
+	pub minMemoryBytes: I64
+	pub maxMemoryBytes: I64
+	pub maxPids: I64
+	pub maxCpuQuotaRatio: I64
+	pub maxNofileRlimit: U64
+}
+
+/// Audited isolation summary produced by `ValidateIsolation`.
+pub struct IsolationReport {
+	pub effectiveMemoryBytes: I64
+	pub effectivePidsLimit: I64
+	pub effectiveVcpuCount: I32
+	pub capabilityCount: I64
+	pub namespaceCount: I64
+	pub readonlyRootfs: Bool
+	pub seccompEnabled: Bool
+}
+
+def IsolationPolicy {
+	/// Default hardened production policy:
+	/// - Default-deny dangerous capabilities (`CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, `CAP_SYS_MODULE`, etc.)
+	/// - Enforces read-only rootfs, `noNewPrivileges`, default-deny seccomp, bounded memory/CPU/PIDs,
+	///   and isolated `pid`/`mount`/`ipc`/`uts`/`network` namespaces.
+	pub fun DefaultStrict() -> IsolationPolicy {
+		IsolationPolicy{
+			requireReadOnlyRootfs: true
+			requireNoNewPrivileges: true
+			requireSeccomp: true
+			requireNonRootUser: true
+			allowHostNamespaces: false
+			requiredNamespaces: ["pid", "mount", "ipc", "uts", "network"]
+			deniedCapabilities: [
+				"CAP_SYS_ADMIN", "CAP_SYS_PTRACE", "CAP_SYS_MODULE", "CAP_SYS_RAWIO",
+				"CAP_SYS_BOOT", "CAP_SYS_CHROOT", "CAP_NET_ADMIN", "CAP_DAC_OVERRIDE",
+				"CAP_DAC_READ_SEARCH", "CAP_SETUID", "CAP_SETGID", "CAP_MKNOD", "CAP_BPF",
+				"CAP_PERFMON", "CAP_MAC_ADMIN", "CAP_MAC_OVERRIDE", "CAP_CHECKPOINT_RESTORE",
+			]
+			allowedCapabilities: [
+				"CAP_CHOWN", "CAP_FOWNER", "CAP_KILL", "CAP_NET_BIND_SERVICE", "CAP_AUDIT_WRITE",
+				"CAP_SETPCAP",
+			]
+			enforceCapabilityAllowlist: true
+			deniedSyscalls: [
+				"ptrace", "kexec_load", "kexec_file_load", "mount", "umount2", "init_module",
+				"finit_module", "delete_module", "bpf", "setns", "unshare", "reboot", "pivot_root",
+				"swapon", "swapoff",
+			]
+			minMemoryBytes: 4 * 1024 * 1024
+			maxMemoryBytes: 1024 * 1024 * 1024
+			maxPids: 1024
+			maxCpuQuotaRatio: 8
+			maxNofileRlimit: 65536u64
+		}
+	}
+}
+
+fun ListContains(items: List[String], target: String) -> Bool {
+	var i: I64 = 0
+	for i < items.Len() {
+		if items[i] == target {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun ValidateCapList(caps: List[String], setName: String, policy: IsolationPolicy) -> I64 ! spec.OciError {
+	var i: I64 = 0
+	for i < caps.Len() {
+		let cap = caps[i]
+		if !cap.StartsWith("CAP_") {
+			return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: malformed capability '" + cap + "' in " + setName))
+		}
+		if ListContains(policy.deniedCapabilities, cap) {
+			return .Err(spec.NewOciError(
+				.PolicyViolation,
+				"oci.isolation: dangerous capability denied (" + cap + " in " + setName + ")",
+			))
+		}
+		if policy.enforceCapabilityAllowlist && !ListContains(policy.allowedCapabilities, cap) {
+			return .Err(spec.NewOciError(
+				.PolicyViolation,
+				"oci.isolation: capability not in allowlist (" + cap + " in " + setName + ")",
+			))
+		}
+		i += 1
+	}
+	.Ok(caps.Len())
+}
+
+fun ValidateSeccomp(seccompOpt: Option[spec.OciSeccomp], policy: IsolationPolicy) -> Bool ! spec.OciError {
+	match seccompOpt {
+		.None => {
+			if policy.requireSeccomp {
+				return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: seccomp profile is required"))
+			}
+			.Ok(false)
+		}
+		.Some(sc) => {
+			let isDefaultDeny = sc.defaultAction == "SCMP_ACT_ERRNO" || sc.defaultAction == "SCMP_ACT_KILL" ||
+				sc.defaultAction == "SCMP_ACT_KILL_PROCESS" ||
+				sc.defaultAction == "SCMP_ACT_KILL_THREAD"
+			if !isDefaultDeny {
+				return .Err(spec.NewOciError(
+					.PolicyViolation,
+					"oci.isolation: seccomp defaultAction must be default-deny, got '" + sc.defaultAction + "'",
+				))
+			}
+			var i: I64 = 0
+			for i < sc.syscalls.Len() {
+				let rule = sc.syscalls[i]
+				if rule.action == "SCMP_ACT_ALLOW" {
+					var j: I64 = 0
+					for j < rule.names.Len() {
+						let scName = rule.names[j]
+						if ListContains(policy.deniedSyscalls, scName) {
+							return .Err(spec.NewOciError(
+								.PolicyViolation,
+								"oci.isolation: seccomp profile allows forbidden syscall '" + scName + "'",
+							))
+						}
+						j += 1
+					}
+				}
+				i += 1
+			}
+			.Ok(true)
+		}
+	}
+}
+
+fun ValidateMounts(mounts: List[spec.OciMount]) -> Unit ! spec.OciError {
+	var i: I64 = 0
+	for i < mounts.Len() {
+		let m = mounts[i]
+		if m.destination == "/" {
+			return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: mounting over root '/' is forbidden"))
+		}
+		if m.destination == "/proc/kcore" || m.destination == "/dev/mem" || m.destination == "/dev/kmem" {
+			return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: sensitive host path mount forbidden: " + m.destination))
+		}
+		if (m.kind == "bind" || m.kind == "rbind") &&
+				(m.source == "/" || m.source == "/etc" || m.source == "/var/run/docker.sock") {
+			return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: privileged host bind source forbidden: " + m.source))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates `cfg` against `policy`, rejecting dangerous capabilities, missing namespaces,
+/// permissive seccomp profiles, writable rootfs violations, and unbounded cgroup/rlimit resources.
+pub fun ValidateIsolation(cfg: spec.OciConfig, policy: IsolationPolicy) -> IsolationReport ! spec.OciError {
+	try spec.ValidateOciConfig(cfg)
+
+	if policy.requireReadOnlyRootfs && !cfg.root.readonly {
+		return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: root.readonly must be true"))
+	}
+	if policy.requireNoNewPrivileges && !cfg.process.noNewPrivileges {
+		return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: process.noNewPrivileges must be true"))
+	}
+	if policy.requireNonRootUser && (cfg.process.user.uid == 0 || cfg.process.user.gid == 0) {
+		return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: non-root uid/gid required"))
+	}
+
+	// Validate all 5 POSIX capability sets.
+	var totalCaps: I64 = 0
+	totalCaps += try ValidateCapList(cfg.process.capabilities.bounding, "bounding", policy)
+	totalCaps += try ValidateCapList(cfg.process.capabilities.effective, "effective", policy)
+	totalCaps += try ValidateCapList(cfg.process.capabilities.inheritable, "inheritable", policy)
+	totalCaps += try ValidateCapList(cfg.process.capabilities.permitted, "permitted", policy)
+	totalCaps += try ValidateCapList(cfg.process.capabilities.ambient, "ambient", policy)
+
+	// Validate POSIX rlimits.
+	var i: I64 = 0
+	for i < cfg.process.rlimits.Len() {
+		let rl = cfg.process.rlimits[i]
+		if rl.soft > rl.hard {
+			return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: rlimit soft exceeds hard for " + rl.kind))
+		}
+		if rl.kind == "RLIMIT_NOFILE" && policy.maxNofileRlimit > 0u64 && rl.hard > policy.maxNofileRlimit {
+			return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: RLIMIT_NOFILE hard exceeds policy cap"))
+		}
+		i += 1
+	}
+
+	// Validate mounts.
+	try ValidateMounts(cfg.mounts)
+
+	// Validate Linux namespaces.
+	let presentNs: List[String] = []
+	i = 0
+	for i < cfg.linux.namespaces.Len() {
+		let ns = cfg.linux.namespaces[i]
+		if !policy.allowHostNamespaces && ns.path.Len() > 0 {
+			return .Err(spec.NewOciError(
+				.PolicyViolation,
+				"oci.isolation: joining external/host namespace path forbidden: " + ns.kind + " -> " + ns.path,
+			))
+		}
+		presentNs.Push(ns.kind)
+		i += 1
+	}
+	i = 0
+	for i < policy.requiredNamespaces.Len() {
+		let reqNs = policy.requiredNamespaces[i]
+		if !ListContains(presentNs, reqNs) {
+			return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: missing required namespace '" + reqNs + "'"))
+		}
+		i += 1
+	}
+
+	// Validate cgroup memory / CPU / PIDs limits.
+	let memLimit = cfg.linux.resources.memory.limit
+	if memLimit <= 0 {
+		return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: memory limit must be explicitly set (> 0)"))
+	}
+	if memLimit < policy.minMemoryBytes || memLimit > policy.maxMemoryBytes {
+		return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: memory limit outside policy bounds"))
+	}
+	if cfg.linux.resources.memory.reservation > memLimit {
+		return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: memory reservation exceeds memory limit"))
+	}
+
+	let pidsLimit = cfg.linux.resources.pids.limit
+	if pidsLimit <= 0 || pidsLimit > policy.maxPids {
+		return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: pids limit must be in 1..maxPids"))
+	}
+
+	let cpuQuota = cfg.linux.resources.cpu.quota
+	let cpuPeriod = cfg.linux.resources.cpu.period
+	var vcpus: I32 = 1i32
+	if cpuQuota < 0 {
+		return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: negative cpu quota forbidden"))
+	}
+	if cpuQuota > 0 {
+		if cpuPeriod == 0u64 {
+			return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: cpu period must be > 0 when quota is set"))
+		}
+		let maxQuota = cpuPeriod as I64 * policy.maxCpuQuotaRatio
+		if cpuQuota > maxQuota {
+			return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: cpu quota exceeds policy ratio cap"))
+		}
+		let computed = (cpuQuota + cpuPeriod as I64 - 1) / cpuPeriod as I64
+		if computed >= 1 && computed <= 16 {
+			vcpus = computed as I32
+		}
+	}
+
+	// Validate seccomp profile.
+	let seccompEnabled = try ValidateSeccomp(cfg.linux.seccomp, policy)
+
+	.Ok(IsolationReport{
+		effectiveMemoryBytes: memLimit
+		effectivePidsLimit: pidsLimit
+		effectiveVcpuCount: vcpus
+		capabilityCount: totalCaps
+		namespaceCount: cfg.linux.namespaces.Len()
+		readonlyRootfs: cfg.root.readonly
+		seccompEnabled: seccompEnabled
+	})
+}

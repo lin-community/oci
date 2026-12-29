@@ -1,0 +1,20 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import oci_runtime.image as oci_image
+import s3
+import std.testing
+
+@Test
+fun TestS3RegistryBlobSourceClientWiring(t: ^testing.Test) {
+	var s3Cfg = s3.S3Config.New(
+		"http://127.0.0.1:9000",
+		"us-east-1",
+		"AKIAIOSFODNN7EXAMPLE",
+		"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+	)
+	s3Cfg.pathStyle = true
+	let mirror = S3BlobSourceConfig.New(s3Cfg, "oci-registry-blobs", "v2/blobs")
+	let src = oci_image.S3RegistryBlobSource.New(mirror)
+	t.Equal(src.config.bucket, "oci-registry-blobs")
+	t.Equal(src.client.config.region, "us-east-1")
+}

@@ -1,0 +1,417 @@
+//! OCI container lifecycle manager (`ContainerManager`) backed directly by `vmm.machine.MicroVm`
+//! (generic over any `vmm.backend.HypervisorBackend`, `fs_bare.BlockDevice`, and `net_bare.NetDevice`).
+
+import fs_bare
+import net_bare
+import oci_runtime.isolation
+import oci_runtime.spec
+import vmm.backend as vmm_backend
+import vmm.machine as vmm_machine
+import vmm.virtio as vmm_virtio
+
+/// Standard POSIX signals supported by `ContainerManager.Kill`.
+pub const SIGNAL_SIGHUP: I32 = 1i32
+pub const SIGNAL_SIGINT: I32 = 2i32
+pub const SIGNAL_SIGKILL: I32 = 9i32
+pub const SIGNAL_SIGTERM: I32 = 15i32
+
+/// Minimum guest RAM allocation for a lightweight microVM container (256 KiB).
+pub const MIN_MICROVM_RAM_BYTES: U64 = 256u64 * 1024u64
+
+/// Maximum default capped guest RAM for offline/unit-test microVM instances when `guestRamBytes == 0`.
+pub const DEFAULT_MICROVM_RAM_BYTES: U64 = 1024u64 * 1024u64
+
+/// Input options for creating a new OCI container backed by a `vmm.MicroVm`.
+pub struct ContainerCreateOptions {
+	pub id: String
+	pub bundlePath: String
+	pub config: spec.OciConfig
+	pub arch: vmm_backend.Arch
+	pub guestRamBytes: U64
+	pub rngSeed: U64
+}
+
+def ContainerCreateOptions {
+	/// Builds `ContainerCreateOptions` with sensible defaults (`Aarch64`, `DEFAULT_MICROVM_RAM_BYTES`).
+	pub fun New(id: String, bundlePath: String, config: spec.OciConfig) -> ContainerCreateOptions {
+		ContainerCreateOptions{
+			id: id
+			bundlePath: bundlePath
+			config: config
+			arch: .Aarch64
+			guestRamBytes: DEFAULT_MICROVM_RAM_BYTES
+			rngSeed: 1u64
+		}
+	}
+}
+
+/// Result returned by `ContainerManager.Start` and `ContainerManager.Step`.
+pub struct ContainerRunResult {
+	pub state: spec.ContainerState
+	pub vmReport: vmm_machine.VmRunReport
+	pub consoleOutput: List[U8]
+}
+
+struct ManagedContainer[B, D, N] {
+	id: String
+	bundlePath: String
+	config: spec.OciConfig
+	state: spec.ContainerState
+	isolationReport: isolation.IsolationReport
+	vm: vmm_machine.MicroVm[B, D, N]
+	exitCode: I32
+	lastSignal: I32
+	totalExits: U64
+}
+
+/// OCI container lifecycle manager implementing `Create`, `Start`, `Step`, `State`, `Kill`, `Delete`,
+/// and `List` directly over `vmm.machine.MicroVm[B, D, N]`.
+pub struct ContainerManager[B, D, N] {
+	pub policy: isolation.IsolationPolicy
+	containers: List[ManagedContainer[B, D, N]]
+	nextPid: I64
+}
+
+fun IsValidContainerId(id: String) -> Bool {
+	if id.Len() == 0 || id.Len() > 128 {
+		return false
+	}
+	if id == "." || id == ".." {
+		return false
+	}
+	var i: I64 = 0
+	for i < id.Len() {
+		let b = id.ByteAt(i)
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+			b == b'-' || b == b'_' || b == b'.'
+		if !ok {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun EmptyRunReport() -> vmm_machine.VmRunReport {
+	vmm_machine.VmRunReport{
+		stopReason: .StepLimit
+		exitsHandled: 0u64
+		mmioReads: 0u64
+		mmioWrites: 0u64
+		ioIns: 0u64
+		ioOuts: 0u64
+		irqsInjected: 0u64
+		irqWindows: 0u64
+		interrupts: 0u64
+	}
+}
+
+def[B, D, N] ContainerManager[B, D, N] where B: vmm_backend.HypervisorBackend, D: fs_bare.BlockDevice, N: net_bare.NetDevice {
+	/// Creates a `ContainerManager` enforcing `policy`.
+	pub fun New(policy: isolation.IsolationPolicy) -> ContainerManager[B, D, N] {
+		ContainerManager[B, D, N]{ policy: policy; containers: []; nextPid: 1000 }
+	}
+
+	/// Creates a `ContainerManager` enforcing `IsolationPolicy.DefaultStrict()`.
+	pub fun DefaultStrict() -> ContainerManager[B, D, N] {
+		ContainerManager[B, D, N].New(isolation.IsolationPolicy.DefaultStrict())
+	}
+
+	fun FindIndex(self, id: String) -> I64 {
+		var i: I64 = 0
+		for i < self.containers.Len() {
+			if self.containers[i].id == id {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+
+	/// Returns total number of managed containers.
+	pub fun Count(self) -> I64 {
+		self.containers.Len()
+	}
+
+	/// OCI `create`: validates `opts.config` against OCI spec & `self.policy`, creates a
+	/// `vmm.machine.MicroVm` with `hypervisor`, `blockDev` (`fs-bare`), and `netDev` (`net-bare`),
+	/// loads `kernelElf`, and transitions the container to `.Created`.
+	pub fun Create(
+		var self,
+		opts: ContainerCreateOptions,
+		var hypervisor: B,
+		blockDev: D,
+		netDev: N,
+		kernelElf: Slice[U8],
+	) -> spec.ContainerState ! spec.OciError {
+		if !IsValidContainerId(opts.id) {
+			return .Err(spec.NewOciError(.InvalidSpec, "oci.runtime: invalid container id '" + opts.id + "'"))
+		}
+		if opts.bundlePath.Len() == 0 {
+			return .Err(spec.NewOciError(.InvalidSpec, "oci.runtime: bundlePath cannot be empty"))
+		}
+		if self.FindIndex(opts.id) >= 0 {
+			return .Err(spec.NewOciError(.AlreadyExists, "oci.runtime: container already exists: " + opts.id))
+		}
+		let isoReport = try isolation.ValidateIsolation(opts.config, self.policy)
+
+		var ramBytes = if opts.guestRamBytes > 0u64 {
+			opts.guestRamBytes
+		} else {
+			DEFAULT_MICROVM_RAM_BYTES
+		}
+		if ramBytes < MIN_MICROVM_RAM_BYTES {
+			ramBytes = MIN_MICROVM_RAM_BYTES
+		}
+		if ramBytes > isoReport.effectiveMemoryBytes as U64 {
+			ramBytes = isoReport.effectiveMemoryBytes as U64
+		}
+
+		let vmCfg = vmm_backend.VmConfig{
+			arch: opts.arch
+			vcpuCount: isoReport.effectiveVcpuCount
+			memoryBytes: ramBytes
+			enableIrqChip: true
+		}
+
+		var vm = match vmm_machine.MicroVm[B, D, N].New(
+			var hypervisor,
+			vmCfg,
+			vmm_machine.DEFAULT_RAM_BASE,
+			blockDev,
+			netDev,
+			opts.rngSeed,
+		) {
+			.Ok(m) => m
+			.Err(e) => return .Err(spec.NewOciError(.HypervisorError, "oci.runtime: MicroVm.New failed: " + e.ToString()))
+		}
+
+		match vm.LoadElf64Kernel(kernelElf) {
+			.Ok(_) => {}
+			.Err(e) => {
+				_ = vm.Destroy()
+				return .Err(spec.NewOciError(.HypervisorError, "oci.runtime: LoadElf64Kernel failed: " + e.ToString()))
+			}
+		}
+
+		let pid = self.nextPid
+		self.nextPid += 1
+		let st = spec.ContainerState{
+			ociVersion: opts.config.ociVersion
+			id: opts.id
+			status: .Created
+			pid: pid
+			bundle: opts.bundlePath
+			annotations: opts.config.annotations
+		}
+
+		self.containers.Push(ManagedContainer[B, D, N]{
+			id: opts.id
+			bundlePath: opts.bundlePath
+			config: opts.config
+			state: st
+			isolationReport: isoReport
+			vm: vm
+			exitCode: 0i32
+			lastSignal: 0i32
+			totalExits: 0u64
+		})
+		.Ok(st)
+	}
+
+	/// OCI `start`: transitions a `.Created` container to `.Running` and executes up to `maxExits`
+	/// vCPU exits on its `vmm.MicroVm`. If the guest halts/shuts down, transitions to `.Stopped`;
+	/// if `maxExits == 0` or `StepLimit` is reached, the container remains `.Running`.
+	pub fun Start(var self, id: String, maxExits: U64) -> ContainerRunResult ! spec.OciError {
+		let idx = self.FindIndex(id)
+		if idx < 0 {
+			return .Err(spec.NewOciError(.NotFound, "oci.runtime: container not found: " + id))
+		}
+		var rec = self.containers[idx]
+		if rec.state.status != .Created {
+			return .Err(spec.NewOciError(
+				.InvalidState,
+				"oci.runtime: cannot start container '" + id + "' in state '" + rec.state.status.ToString() + "'",
+			))
+		}
+		rec.state.status = .Running
+
+		var rep = EmptyRunReport()
+		if maxExits > 0u64 {
+			rep = match rec.vm.RunVcpu(0u32, maxExits) {
+				.Ok(r) => r
+				.Err(e) => {
+					rec.state.status = .Stopped
+					rec.exitCode = 1i32
+					self.containers[idx] = rec
+					return .Err(spec.NewOciError(.HypervisorError, "oci.runtime: RunVcpu failed: " + e.ToString()))
+				}
+			}
+			rec.totalExits += rep.exitsHandled
+			if rep.stopReason == .Halted || rep.stopReason == .Shutdown {
+				rec.state.status = .Stopped
+				rec.exitCode = 0i32
+			}
+		}
+		let consoleOut = rec.vm.bus.console.TakeGuestOutput()
+		let st = rec.state
+		self.containers[idx] = rec
+		.Ok(ContainerRunResult{ state: st; vmReport: rep; consoleOutput: consoleOut })
+	}
+
+	/// Executes up to `maxExits` additional vCPU exits on a `.Running` container.
+	pub fun Step(var self, id: String, maxExits: U64) -> ContainerRunResult ! spec.OciError {
+		let idx = self.FindIndex(id)
+		if idx < 0 {
+			return .Err(spec.NewOciError(.NotFound, "oci.runtime: container not found: " + id))
+		}
+		var rec = self.containers[idx]
+		if rec.state.status != .Running {
+			return .Err(spec.NewOciError(
+				.InvalidState,
+				"oci.runtime: cannot step container '" + id + "' in state '" + rec.state.status.ToString() + "'",
+			))
+		}
+		let rep = match rec.vm.RunVcpu(0u32, maxExits) {
+			.Ok(r) => r
+			.Err(e) => {
+				rec.state.status = .Stopped
+				rec.exitCode = 1i32
+				self.containers[idx] = rec
+				return .Err(spec.NewOciError(.HypervisorError, "oci.runtime: RunVcpu failed: " + e.ToString()))
+			}
+		}
+		rec.totalExits += rep.exitsHandled
+		if rep.stopReason == .Halted || rep.stopReason == .Shutdown {
+			rec.state.status = .Stopped
+			rec.exitCode = 0i32
+		}
+		let consoleOut = rec.vm.bus.console.TakeGuestOutput()
+		let st = rec.state
+		self.containers[idx] = rec
+		.Ok(ContainerRunResult{ state: st; vmReport: rep; consoleOutput: consoleOut })
+	}
+
+	/// Polls VirtIO-Net RX frames from the attached `net-bare` NIC into the container's `MicroVm`.
+	pub fun PollNetRx(var self, id: String) -> I64 ! spec.OciError {
+		let idx = self.FindIndex(id)
+		if idx < 0 {
+			return .Err(spec.NewOciError(.NotFound, "oci.runtime: container not found: " + id))
+		}
+		var rec = self.containers[idx]
+		let delivered = match rec.vm.PollNetRx() {
+			.Ok(n) => n
+			.Err(e) => return .Err(spec.NewOciError(.HypervisorError, "oci.runtime: PollNetRx failed: " + e.ToString()))
+		}
+		self.containers[idx] = rec
+		.Ok(delivered)
+	}
+
+	/// OCI `state`: returns the current `ContainerState` for `id`.
+	pub fun State(self, id: String) -> spec.ContainerState ! spec.OciError {
+		let idx = self.FindIndex(id)
+		if idx < 0 {
+			return .Err(spec.NewOciError(.NotFound, "oci.runtime: container not found: " + id))
+		}
+		.Ok(self.containers[idx].state)
+	}
+
+	/// Returns the OCI Runtime Spec JSON representation of `State(id)`.
+	pub fun StateJson(self, id: String) -> String ! spec.OciError {
+		let st = try self.State(id)
+		.Ok(st.ToJson())
+	}
+
+	/// Returns the audited `IsolationReport` recorded when `id` was created.
+	pub fun IsolationOf(self, id: String) -> isolation.IsolationReport ! spec.OciError {
+		let idx = self.FindIndex(id)
+		if idx < 0 {
+			return .Err(spec.NewOciError(.NotFound, "oci.runtime: container not found: " + id))
+		}
+		.Ok(self.containers[idx].isolationReport)
+	}
+
+	/// Returns the container's recorded exit code.
+	pub fun ExitCode(self, id: String) -> I32 ! spec.OciError {
+		let idx = self.FindIndex(id)
+		if idx < 0 {
+			return .Err(spec.NewOciError(.NotFound, "oci.runtime: container not found: " + id))
+		}
+		.Ok(self.containers[idx].exitCode)
+	}
+
+	/// Returns the last POSIX signal delivered via `Kill`.
+	pub fun LastSignal(self, id: String) -> I32 ! spec.OciError {
+		let idx = self.FindIndex(id)
+		if idx < 0 {
+			return .Err(spec.NewOciError(.NotFound, "oci.runtime: container not found: " + id))
+		}
+		.Ok(self.containers[idx].lastSignal)
+	}
+
+	/// OCI `kill`: delivers POSIX `signal` (`1..64`) to a `.Created` or `.Running` container,
+	/// asserts a shutdown interrupt on the underlying `MicroVm`, and transitions to `.Stopped`.
+	pub fun Kill(var self, id: String, signal: I32) -> spec.ContainerState ! spec.OciError {
+		if signal <= 0i32 || signal > 64i32 {
+			return .Err(spec.NewOciError(.InvalidSpec, "oci.runtime: invalid POSIX signal"))
+		}
+		let idx = self.FindIndex(id)
+		if idx < 0 {
+			return .Err(spec.NewOciError(.NotFound, "oci.runtime: container not found: " + id))
+		}
+		var rec = self.containers[idx]
+		if rec.state.status != .Created && rec.state.status != .Running {
+			return .Err(spec.NewOciError(
+				.InvalidState,
+				"oci.runtime: cannot kill container '" + id + "' in state '" + rec.state.status.ToString() + "'",
+			))
+		}
+		if !rec.vm.destroyed {
+			_ = rec.vm.backend.InjectIrq(rec.vm.vmId, vmm_virtio.CONSOLE_IRQ, true)
+		}
+		rec.lastSignal = signal
+		rec.exitCode = 128i32 + signal
+		rec.state.status = .Stopped
+		let st = rec.state
+		self.containers[idx] = rec
+		.Ok(st)
+	}
+
+	/// OCI `delete`: destroys the underlying `vmm.MicroVm` and removes container `id`.
+	/// Refuses to delete a `.Running` container unless `force == true`.
+	pub fun Delete(var self, id: String, force: Bool) -> Unit ! spec.OciError {
+		let idx = self.FindIndex(id)
+		if idx < 0 {
+			return .Err(spec.NewOciError(.NotFound, "oci.runtime: container not found: " + id))
+		}
+		var rec = self.containers[idx]
+		if rec.state.status == .Running && !force {
+			return .Err(spec.NewOciError(.InvalidState, "oci.runtime: cannot delete running container '" + id + "' without force"))
+		}
+		match rec.vm.Destroy() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(spec.NewOciError(.HypervisorError, "oci.runtime: MicroVm.Destroy failed: " + e.ToString()))
+		}
+		let kept = List[ManagedContainer[B, D, N]].WithCapacity(self.containers.Len() - 1)
+		var i: I64 = 0
+		for i < self.containers.Len() {
+			if i != idx {
+				kept.Push(self.containers[i])
+			}
+			i += 1
+		}
+		self.containers = kept
+		.Ok(.())
+	}
+
+	/// OCI `list`: returns `ContainerState` snapshots for all managed containers.
+	pub fun List(self) -> List[spec.ContainerState] {
+		let out = List[spec.ContainerState].WithCapacity(self.containers.Len())
+		var i: I64 = 0
+		for i < self.containers.Len() {
+			out.Push(self.containers[i].state)
+			i += 1
+		}
+		out
+	}
+}

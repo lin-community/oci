@@ -1,0 +1,143 @@
+//! `oci_runtime` root facade re-exporting the pure-Lin OCI / microVM container runtime
+//! and image unpacker layers.
+//!
+//! Strict layered acyclic DAG (`0` import cycles):
+//! - Layer 0 `oci_runtime.spec`: OCI Runtime Spec v1.0/1.2 (`OciConfig`, `ContainerState`) &
+//!   OCI Image Spec (`ImageIndex`, `ImageManifest`, `Descriptor`, constant-time `sha256:` `Digest`).
+//! - Layer 1 `oci_runtime.image`: Content-addressable `BlobStore`, `S3BlobSourceConfig` /
+//!   `S3RegistryBlobSource` (`s3`), and multi-layer unpacker (`tar` + `gzip` + `zstd-pure`) with
+//!   OCI whiteouts (`.wh.*`, `.wh..wh..opq`) and strict anti-tar-slip/symlink/bomb guards.
+//! - Layer 1 `oci_runtime.isolation`: Default-deny capability, seccomp, namespace, mount,
+//!   rlimit, cgroup resource, and read-only rootfs policy validator.
+//! - Layer 2 `oci_runtime.runtime`: `ContainerManager[B, D, N]` (`Create`/`Start`/`Step`/`State`/
+//!   `Kill`/`Delete`/`List`) backed by `vmm.MicroVm`, `fs-bare` rootfs disk, and `net-bare` NIC.
+
+import oci_runtime.image as oci_image
+import oci_runtime.isolation as oci_isolation
+import oci_runtime.runtime as oci_runtime_rt
+import oci_runtime.spec as oci_spec
+import tar
+
+// --- Layer 0: spec ---
+pub const DIGEST_ALGO_SHA256: String = oci_spec.DIGEST_ALGO_SHA256
+pub const OCI_RUNTIME_VERSION_1_0: String = oci_spec.OCI_RUNTIME_VERSION_1_0
+pub const OCI_RUNTIME_VERSION_1_2: String = oci_spec.OCI_RUNTIME_VERSION_1_2
+pub const MEDIA_TYPE_IMAGE_INDEX: String = oci_spec.MEDIA_TYPE_IMAGE_INDEX
+pub const MEDIA_TYPE_IMAGE_MANIFEST: String = oci_spec.MEDIA_TYPE_IMAGE_MANIFEST
+pub const MEDIA_TYPE_IMAGE_CONFIG: String = oci_spec.MEDIA_TYPE_IMAGE_CONFIG
+pub const MEDIA_TYPE_LAYER_TAR: String = oci_spec.MEDIA_TYPE_LAYER_TAR
+pub const MEDIA_TYPE_LAYER_TAR_GZIP: String = oci_spec.MEDIA_TYPE_LAYER_TAR_GZIP
+pub const MEDIA_TYPE_LAYER_TAR_ZSTD: String = oci_spec.MEDIA_TYPE_LAYER_TAR_ZSTD
+
+pub type OciErrorKind = oci_spec.OciErrorKind
+pub type OciError = oci_spec.OciError
+pub type Digest = oci_spec.Digest
+pub type OciRoot = oci_spec.OciRoot
+pub type OciUser = oci_spec.OciUser
+pub type OciCapabilities = oci_spec.OciCapabilities
+pub type OciRlimit = oci_spec.OciRlimit
+pub type OciProcess = oci_spec.OciProcess
+pub type OciMount = oci_spec.OciMount
+pub type OciNamespace = oci_spec.OciNamespace
+pub type OciMemoryResources = oci_spec.OciMemoryResources
+pub type OciCpuResources = oci_spec.OciCpuResources
+pub type OciPidsResources = oci_spec.OciPidsResources
+pub type OciResources = oci_spec.OciResources
+pub type OciSeccompSyscall = oci_spec.OciSeccompSyscall
+pub type OciSeccomp = oci_spec.OciSeccomp
+pub type OciLinux = oci_spec.OciLinux
+pub type OciConfig = oci_spec.OciConfig
+pub type ContainerStatus = oci_spec.ContainerStatus
+pub type ContainerState = oci_spec.ContainerState
+pub type Platform = oci_spec.Platform
+pub type Descriptor = oci_spec.Descriptor
+pub type ImageManifest = oci_spec.ImageManifest
+pub type ImageIndex = oci_spec.ImageIndex
+
+pub fun NewOciError(kind: OciErrorKind, message: String) -> OciError {
+	oci_spec.NewOciError(kind, message)
+}
+
+pub fun ParseDigest(raw: String) -> Digest ! OciError {
+	oci_spec.ParseDigest(raw)
+}
+
+pub fun ComputeSha256(data: Slice[U8]) -> Digest {
+	oci_spec.ComputeSha256(data)
+}
+
+pub fun VerifySha256(expected: Digest, data: Slice[U8]) -> Unit ! OciError {
+	oci_spec.VerifySha256(expected, data)
+}
+
+pub fun ParseOciConfig(jsonStr: String) -> OciConfig ! OciError {
+	oci_spec.ParseOciConfig(jsonStr)
+}
+
+pub fun ValidateOciConfig(cfg: OciConfig) -> Unit ! OciError {
+	oci_spec.ValidateOciConfig(cfg)
+}
+
+pub fun ParseContainerState(jsonStr: String) -> ContainerState ! OciError {
+	oci_spec.ParseContainerState(jsonStr)
+}
+
+pub fun ParseImageManifest(jsonStr: String) -> ImageManifest ! OciError {
+	oci_spec.ParseImageManifest(jsonStr)
+}
+
+pub fun ParseImageIndex(jsonStr: String) -> ImageIndex ! OciError {
+	oci_spec.ParseImageIndex(jsonStr)
+}
+
+// --- Layer 1: image ---
+pub const WHITEOUT_PREFIX: String = oci_image.WHITEOUT_PREFIX
+pub const WHITEOUT_OPAQUE: String = oci_image.WHITEOUT_OPAQUE
+
+pub type BlobStore = oci_image.BlobStore
+pub type S3BlobSourceConfig = oci_image.S3BlobSourceConfig
+pub type LayerCompression = oci_image.LayerCompression
+pub type UnpackLimits = oci_image.UnpackLimits
+pub type UnpackedEntryKind = oci_image.UnpackedEntryKind
+pub type UnpackedEntry = oci_image.UnpackedEntry
+pub type LayerUnpackStats = oci_image.LayerUnpackStats
+pub type UnpackedRootfs = oci_image.UnpackedRootfs
+
+pub fun PackLayerRaw(entries: List[tar.Entry]) -> List[U8] ! OciError {
+	oci_image.PackLayerRaw(entries)
+}
+
+pub fun PackLayerGzip(entries: List[tar.Entry]) -> List[U8] ! OciError {
+	oci_image.PackLayerGzip(entries)
+}
+
+pub fun PackLayerZstd(entries: List[tar.Entry]) -> List[U8] ! OciError {
+	oci_image.PackLayerZstd(entries)
+}
+
+// --- Layer 1: isolation ---
+pub type IsolationPolicy = oci_isolation.IsolationPolicy
+pub type IsolationReport = oci_isolation.IsolationReport
+
+pub fun ValidateIsolation(cfg: OciConfig, policy: IsolationPolicy) -> IsolationReport ! OciError {
+	oci_isolation.ValidateIsolation(cfg, policy)
+}
+
+// --- Layer 2: runtime ---
+pub const SIGNAL_SIGHUP: I32 = oci_runtime_rt.SIGNAL_SIGHUP
+pub const SIGNAL_SIGINT: I32 = oci_runtime_rt.SIGNAL_SIGINT
+pub const SIGNAL_SIGKILL: I32 = oci_runtime_rt.SIGNAL_SIGKILL
+pub const SIGNAL_SIGTERM: I32 = oci_runtime_rt.SIGNAL_SIGTERM
+pub const DEFAULT_ROOTFS_BLOCKS: I64 = oci_runtime_rt.DEFAULT_ROOTFS_BLOCKS
+
+pub type RootfsDisk = oci_runtime_rt.RootfsDisk
+pub type ContainerCreateOptions = oci_runtime_rt.ContainerCreateOptions
+pub type ContainerRunResult = oci_runtime_rt.ContainerRunResult
+
+pub fun MaterializeRootfsToFsBare(rootfs: UnpackedRootfs, blockCount: I64) -> RootfsDisk ! OciError {
+	oci_runtime_rt.MaterializeRootfsToFsBare(rootfs, blockCount)
+}
+
+pub fun ReadRootfsDiskFile(disk: RootfsDisk, absPath: String) -> List[U8] ! OciError {
+	oci_runtime_rt.ReadRootfsDiskFile(disk, absPath)
+}

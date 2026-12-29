@@ -1,0 +1,527 @@
+@file:When(BuildTarget.IS_TEST)
+
+import fs_bare
+import net_bare
+import oci_runtime.image as oci_image
+import oci_runtime.runtime as oci_rt
+import s3
+import std.testing
+import tar
+import vmm
+
+fun MustOk[T, E](res: T ! E) -> T where E: ToString {
+	match res {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+}
+
+@Test
+fun TestOciRuntimeSpecAndImageSpecJsonRoundTrip(t: ^testing.Test) {
+	let cfg = OciConfig.DefaultMinimal(["/bin/init", "--serve"])
+	let cfgJson = cfg.ToJson()
+	let parsed = MustOk(ParseOciConfig(cfgJson))
+	t.Equal(parsed.ociVersion, OCI_RUNTIME_VERSION_1_2)
+	t.Equal(parsed.root.path, "rootfs")
+	t.Equal(parsed.root.readonly, true)
+	t.Equal(parsed.process.args.Len(), 2)
+	t.Equal(parsed.process.args[0], "/bin/init")
+	t.Equal(parsed.process.user.uid, 1000)
+	t.Equal(parsed.process.noNewPrivileges, true)
+	t.Equal(parsed.linux.resources.memory.limit, 64 * 1024 * 1024)
+	t.Equal(parsed.linux.resources.pids.limit, 64)
+	t.Equal(parsed.linux.namespaces.Len(), 5)
+
+	// ContainerState JSON round-trip.
+	let st = ContainerState{
+		ociVersion: OCI_RUNTIME_VERSION_1_2
+		id: "ctr-alpha"
+		status: .Running
+		pid: 1042
+		bundle: "/var/lib/oci/ctr-alpha"
+		annotations: ["org.lin.app": "edge-gw"]
+	}
+	let stParsed = MustOk(ParseContainerState(st.ToJson()))
+	t.Equal(stParsed.id, "ctr-alpha")
+	t.Equal(stParsed.status, ContainerStatus.Running)
+	t.Equal(stParsed.pid, 1042)
+	t.Equal(stParsed.bundle, "/var/lib/oci/ctr-alpha")
+	t.Equal(stParsed.annotations.GetOr("org.lin.app", ""), "edge-gw")
+
+	// ImageManifest & ImageIndex round-trip with strict digest verification.
+	let cfgBlob = b"{\"architecture\":\"arm64\",\"os\":\"linux\"}"
+	let layerBlob = b"synthetic-layer-payload"
+	let cfgDesc = Descriptor.FromBlob(MEDIA_TYPE_IMAGE_CONFIG, cfgBlob)
+	let layerDesc = Descriptor.FromBlob(MEDIA_TYPE_LAYER_TAR_GZIP, layerBlob)
+	MustOk(cfgDesc.VerifyBlob(cfgBlob))
+	MustOk(layerDesc.VerifyBlob(layerBlob))
+
+	let manifest = ImageManifest{
+		schemaVersion: 2
+		mediaType: MEDIA_TYPE_IMAGE_MANIFEST
+		config: cfgDesc
+		layers: [layerDesc]
+		annotations: ["org.opencontainers.image.title": "demo"]
+	}
+	let mJson = manifest.ToJson()
+	let mParsed = MustOk(ParseImageManifest(mJson))
+	t.Equal(mParsed.schemaVersion, 2)
+	t.Equal(mParsed.config.digest, cfgDesc.digest)
+	t.Equal(mParsed.layers.Len(), 1)
+	t.Equal(mParsed.layers[0].digest, layerDesc.digest)
+
+	var mDesc = Descriptor.FromBlob(MEDIA_TYPE_IMAGE_MANIFEST, mJson.Bytes())
+	mDesc.platform = .Some(Platform{ architecture: "arm64"; os: "linux"; variant: "v8" })
+	let idx = ImageIndex{
+		schemaVersion: 2
+		mediaType: MEDIA_TYPE_IMAGE_INDEX
+		manifests: [mDesc]
+		annotations: [:]
+	}
+	let idxParsed = MustOk(ParseImageIndex(idx.ToJson()))
+	match idxParsed.FindPlatform("linux", "arm64") {
+		.Some(found) => t.Equal(found.digest, mDesc.digest)
+		.None => panic "expected linux/arm64 manifest in ImageIndex"
+	}
+
+	// Reject malformed digests and tampered bytes.
+	match ParseDigest("md5:0123456789abcdef0123456789abcdef") {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.InvalidDigest)
+		.Ok(_) => panic "expected InvalidDigest for md5"
+	}
+	match ParseDigest("sha256:ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789") {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.InvalidDigest)
+		.Ok(_) => panic "expected InvalidDigest for uppercase hex"
+	}
+	match layerDesc.VerifyBlob(b"tampered-layer-payload!") {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.DigestMismatch)
+		.Ok(_) => panic "expected DigestMismatch on tampered payload"
+	}
+}
+
+@Test
+fun TestOciImageUnpackGzipZstdAndWhiteouts(t: ^testing.Test) {
+	// Layer 1 (.tar.gz via gzip): base filesystem.
+	let layer1Entries: List[tar.Entry] = [
+		tar.Entry.Dir("etc"),
+		tar.Entry.File("etc/os-release", "ID=lin-os\nVERSION=0.1\n"),
+		tar.Entry.File("etc/stale.conf", "remove-me=true\n"),
+		tar.Entry.Dir("var"),
+		tar.Entry.Dir("var/cache"),
+		tar.Entry.File("var/cache/old1.bin", "old-cache-1"),
+		tar.Entry.File("var/cache/old2.bin", "old-cache-2"),
+		tar.Entry.Dir("bin"),
+		tar.Entry.File("bin/init", "#!/bin/sh\necho hi\n"),
+		tar.Entry.Symlink("bin/sh", "init"),
+	]
+	let layer1Gz = MustOk(PackLayerGzip(layer1Entries))
+
+	// Layer 2 (.tar.zst via zstd-pure): whiteout stale file, opaque clear var/cache, update os-release.
+	let layer2Entries: List[tar.Entry] = [
+		tar.Entry.File("etc/.wh.stale.conf", ""),
+		tar.Entry.File("etc/os-release", "ID=lin-os\nVERSION=0.2\n"),
+		tar.Entry.File("var/cache/.wh..wh..opq", ""),
+		tar.Entry.File("var/cache/fresh.txt", "fresh-cache-entry"),
+	]
+	let layer2Zst = MustOk(PackLayerZstd(layer2Entries))
+
+	var store = BlobStore.New()
+	let cfgDesc = store.Put(MEDIA_TYPE_IMAGE_CONFIG, b"{\"os\":\"linux\",\"architecture\":\"arm64\"}")
+	let d1 = store.Put(MEDIA_TYPE_LAYER_TAR_GZIP, layer1Gz.AsSlice())
+	let d2 = store.Put(MEDIA_TYPE_LAYER_TAR_ZSTD, layer2Zst.AsSlice())
+
+	let manifest = ImageManifest{
+		schemaVersion: 2
+		mediaType: MEDIA_TYPE_IMAGE_MANIFEST
+		config: cfgDesc
+		layers: [d1, d2]
+		annotations: [:]
+	}
+
+	let rootfs = MustOk(oci_image.UnpackManifest[BlobStore](manifest, store, UnpackLimits.Default()))
+	t.Equal(rootfs.layersApplied, 2)
+	t.Equal(rootfs.whiteoutsApplied, 1)
+	t.Equal(rootfs.opaqueDirsCleared, 1)
+
+	// Verify whiteout & opaque deletions took effect.
+	t.Equal(rootfs.HasPath("etc/stale.conf"), false)
+	t.Equal(rootfs.HasPath("var/cache/old1.bin"), false)
+	t.Equal(rootfs.HasPath("var/cache/old2.bin"), false)
+
+	// Verify surviving & updated files.
+	t.Equal(String.FromBytes(MustOk(rootfs.ReadFile("etc/os-release")).AsSlice()), "ID=lin-os\nVERSION=0.2\n")
+	t.Equal(String.FromBytes(MustOk(rootfs.ReadFile("var/cache/fresh.txt")).AsSlice()), "fresh-cache-entry")
+	t.Equal(rootfs.HasPath("bin/init"), true)
+	match rootfs.GetEntry("bin/sh") {
+		.Some(e) => {
+			t.Equal(e.kind, UnpackedEntryKind.Symlink)
+			t.Equal(e.linkTarget, "init")
+		}
+		.None => panic "expected safe relative symlink bin/sh"
+	}
+}
+
+@Test
+fun TestAntiTarSlipSymlinkEscapeDigestAndBombCaps(t: ^testing.Test) {
+	let limits = UnpackLimits.Default()
+
+	// 1. Direct `../escape` path traversal rejected.
+	let slip1 = MustOk(PackLayerRaw([tar.Entry.File("../escape.txt", "pwn")]))
+	var rf1 = UnpackedRootfs.New()
+	match rf1.ApplyLayerBytes(slip1, MEDIA_TYPE_LAYER_TAR, limits) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.PathTraversal)
+		.Ok(_) => panic "expected PathTraversal for ../escape.txt"
+	}
+
+	// 2. Nested `a/../../escape` path traversal rejected.
+	let slip2 = MustOk(PackLayerRaw([tar.Entry.File("a/../../escape.txt", "pwn")]))
+	var rf2 = UnpackedRootfs.New()
+	match rf2.ApplyLayerBytes(slip2, MEDIA_TYPE_LAYER_TAR, limits) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.PathTraversal)
+		.Ok(_) => panic "expected PathTraversal for a/../../escape.txt"
+	}
+
+	// 3. Absolute path `/etc/passwd` rejected.
+	let absLayer = MustOk(PackLayerRaw([tar.Entry.File("/etc/passwd", "root:x:0:0")]))
+	var rf3 = UnpackedRootfs.New()
+	match rf3.ApplyLayerBytes(absLayer, MEDIA_TYPE_LAYER_TAR, limits) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.PathTraversal)
+		.Ok(_) => panic "expected PathTraversal for absolute path"
+	}
+
+	// 4. Absolute symlink escape rejected.
+	let absSym = MustOk(PackLayerRaw([tar.Entry.Symlink("etc/shadow", "/etc/shadow")]))
+	var rf4 = UnpackedRootfs.New()
+	match rf4.ApplyLayerBytes(absSym, MEDIA_TYPE_LAYER_TAR, limits) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.SymlinkEscape)
+		.Ok(_) => panic "expected SymlinkEscape for absolute symlink"
+	}
+
+	// 5. Relative symlink escape climbing above rootfs rejected.
+	let relSym = MustOk(PackLayerRaw([tar.Entry.Symlink("a/link", "../../outside")]))
+	var rf5 = UnpackedRootfs.New()
+	match rf5.ApplyLayerBytes(relSym, MEDIA_TYPE_LAYER_TAR, limits) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.SymlinkEscape)
+		.Ok(_) => panic "expected SymlinkEscape for relative escape symlink"
+	}
+
+	// 6. Two-step symlink-ancestor pivot attack rejected (`dir -> sub`, then `dir/pwned`).
+	let pivot = MustOk(PackLayerRaw([tar.Entry.Dir("sub"), tar.Entry.Symlink("dir", "sub"), tar.Entry.File("dir/pwned", "escape")]))
+	var rf6 = UnpackedRootfs.New()
+	match rf6.ApplyLayerBytes(pivot, MEDIA_TYPE_LAYER_TAR, limits) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.SymlinkEscape)
+		.Ok(_) => panic "expected SymlinkEscape for symlink-ancestor traversal"
+	}
+
+	// 7. Digest mismatch rejected before decompression.
+	let validGz = MustOk(PackLayerGzip([tar.Entry.File("hello.txt", "world")]))
+	let wrongDesc = Descriptor.FromBlob(MEDIA_TYPE_LAYER_TAR_GZIP, b"different-bytes")
+	var rf7 = UnpackedRootfs.New()
+	match rf7.ApplyVerifiedLayer(wrongDesc, validGz, limits) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.DigestMismatch)
+		.Ok(_) => panic "expected DigestMismatch on ApplyVerifiedLayer"
+	}
+
+	// 8. Gzip and Zstd decompression bomb caps enforced (`LimitExceeded`).
+	let bigPayload = List[U8].WithCapacity(16384)
+	var i: I64 = 0
+	for i < 16384 {
+		bigPayload.Push(b'A')
+		i += 1
+	}
+	let bigEntries = [tar.Entry.Bytes("big.bin", bigPayload, 0o644)]
+	let bigGz = MustOk(PackLayerGzip(bigEntries))
+	let bigZst = MustOk(PackLayerZstd(bigEntries))
+
+	var tightLimits = UnpackLimits.Default()
+	tightLimits.maxLayerUncompressedBytes = 4096
+
+	var rfGzBomb = UnpackedRootfs.New()
+	match rfGzBomb.ApplyLayerBytes(bigGz, MEDIA_TYPE_LAYER_TAR_GZIP, tightLimits) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.LimitExceeded)
+		.Ok(_) => panic "expected LimitExceeded for gzip bomb"
+	}
+	var rfZstBomb = UnpackedRootfs.New()
+	match rfZstBomb.ApplyLayerBytes(bigZst, MEDIA_TYPE_LAYER_TAR_ZSTD, tightLimits) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.LimitExceeded)
+		.Ok(_) => panic "expected LimitExceeded for zstd bomb"
+	}
+
+	// 9. Entry-count bomb cap enforced.
+	let manyEntries = [
+		tar.Entry.File("f1", "1"), tar.Entry.File("f2", "2"), tar.Entry.File("f3", "3"),
+		tar.Entry.File("f4", "4"),
+	]
+	let manyTar = MustOk(PackLayerRaw(manyEntries))
+	var entryCap = UnpackLimits.Default()
+	entryCap.maxEntryCount = 2
+	var rfMany = UnpackedRootfs.New()
+	match rfMany.ApplyLayerBytes(manyTar, MEDIA_TYPE_LAYER_TAR, entryCap) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.LimitExceeded)
+		.Ok(_) => panic "expected LimitExceeded for maxEntryCount"
+	}
+
+	// 10. Single-file cap, total-bytes cap, compressed cap, Windows drive/backslash, and malformed whiteout rejected.
+	var fileCap = UnpackLimits.Default()
+	fileCap.maxFileSize = 1024
+	var rfFileCap = UnpackedRootfs.New()
+	match rfFileCap.ApplyLayerBytes(bigGz, MEDIA_TYPE_LAYER_TAR_GZIP, fileCap) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.LimitExceeded)
+		.Ok(_) => panic "expected LimitExceeded for maxFileSize"
+	}
+
+	var totalCap = UnpackLimits.Default()
+	totalCap.maxTotalUncompressedBytes = 4096
+	var rfTotalCap = UnpackedRootfs.New()
+	match rfTotalCap.ApplyLayerBytes(bigGz, MEDIA_TYPE_LAYER_TAR_GZIP, totalCap) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.LimitExceeded)
+		.Ok(_) => panic "expected LimitExceeded for maxTotalUncompressedBytes"
+	}
+
+	var compCap = UnpackLimits.Default()
+	compCap.maxLayerCompressedBytes = 16
+	var rfCompCap = UnpackedRootfs.New()
+	match rfCompCap.ApplyLayerBytes(bigGz, MEDIA_TYPE_LAYER_TAR_GZIP, compCap) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.LimitExceeded)
+		.Ok(_) => panic "expected LimitExceeded for maxLayerCompressedBytes"
+	}
+
+	let bsTar = MustOk(PackLayerRaw([tar.Entry.File("a\\b.txt", "x")]))
+	var rfBs = UnpackedRootfs.New()
+	match rfBs.ApplyLayerBytes(bsTar, MEDIA_TYPE_LAYER_TAR, limits) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.PathTraversal)
+		.Ok(_) => panic "expected PathTraversal for backslash"
+	}
+
+	let driveTar = MustOk(PackLayerRaw([tar.Entry.File("C:evil.txt", "x")]))
+	var rfDrive = UnpackedRootfs.New()
+	match rfDrive.ApplyLayerBytes(driveTar, MEDIA_TYPE_LAYER_TAR, limits) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.PathTraversal)
+		.Ok(_) => panic "expected PathTraversal for drive letter"
+	}
+
+	let badWh = MustOk(PackLayerRaw([tar.Entry.File("etc/.wh.", "")]))
+	var rfWh = UnpackedRootfs.New()
+	match rfWh.ApplyLayerBytes(badWh, MEDIA_TYPE_LAYER_TAR, limits) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.InvalidArchive)
+		.Ok(_) => panic "expected InvalidArchive for malformed whiteout"
+	}
+}
+
+@Test
+fun TestIsolationPolicyEnforcement(t: ^testing.Test) {
+	let policy = IsolationPolicy.DefaultStrict()
+	let baseCfg = OciConfig.DefaultMinimal(["/bin/app"])
+	let rep = MustOk(ValidateIsolation(baseCfg, policy))
+	t.Equal(rep.readonlyRootfs, true)
+	t.Equal(rep.seccompEnabled, true)
+	t.Equal(rep.effectivePidsLimit, 64)
+	t.Equal(rep.effectiveVcpuCount, 1i32)
+
+	// 1. Default-deny CAP_SYS_ADMIN.
+	let badCap = OciConfig.DefaultMinimal(["/bin/app"])
+	badCap.process.capabilities.bounding.Push("CAP_SYS_ADMIN")
+	match ValidateIsolation(badCap, policy) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.PolicyViolation)
+		.Ok(_) => panic "expected CAP_SYS_ADMIN denial"
+	}
+
+	// 2. Read-only rootfs guard.
+	var rwRoot = OciConfig.DefaultMinimal(["/bin/app"])
+	rwRoot.root.readonly = false
+	match ValidateIsolation(rwRoot, policy) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.PolicyViolation)
+		.Ok(_) => panic "expected writable rootfs denial"
+	}
+
+	// 3. Unbounded memory / excessive PIDs / bad rlimit rejected.
+	var noMem = OciConfig.DefaultMinimal(["/bin/app"])
+	noMem.linux.resources.memory.limit = 0
+	match ValidateIsolation(noMem, policy) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.PolicyViolation)
+		.Ok(_) => panic "expected memory limit violation"
+	}
+
+	var hugePids = OciConfig.DefaultMinimal(["/bin/app"])
+	hugePids.linux.resources.pids.limit = 99999
+	match ValidateIsolation(hugePids, policy) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.PolicyViolation)
+		.Ok(_) => panic "expected pids limit violation"
+	}
+
+	// 4. Dangerous seccomp allowed syscall rejected.
+	var badSeccomp = OciConfig.DefaultMinimal(["/bin/app"])
+	badSeccomp.linux.seccomp = .Some(OciSeccomp{
+		defaultAction: "SCMP_ACT_ERRNO"
+		architectures: ["SCMP_ARCH_AARCH64"]
+		syscalls: [OciSeccompSyscall{ names: ["ptrace"]; action: "SCMP_ACT_ALLOW" }]
+	})
+	match ValidateIsolation(badSeccomp, policy) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.PolicyViolation)
+		.Ok(_) => panic "expected seccomp ptrace denial"
+	}
+
+	// 5. Host namespace sharing rejected.
+	let hostNs = OciConfig.DefaultMinimal(["/bin/app"])
+	hostNs.linux.namespaces[1] = OciNamespace{ kind: "network"; path: "/proc/1/ns/net" }
+	match ValidateIsolation(hostNs, policy) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.PolicyViolation)
+		.Ok(_) => panic "expected host namespace denial"
+	}
+
+	// 6. Privileged bind mount & inverted rlimit rejected.
+	let badMount = OciConfig.DefaultMinimal(["/bin/app"])
+	badMount.mounts.Push(OciMount{
+		destination: "/var/run/docker.sock"
+		kind: "bind"
+		source: "/var/run/docker.sock"
+		options: ["rw"]
+	})
+	match ValidateIsolation(badMount, policy) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.PolicyViolation)
+		.Ok(_) => panic "expected privileged bind mount denial"
+	}
+
+	let badRlim = OciConfig.DefaultMinimal(["/bin/app"])
+	badRlim.process.rlimits.Push(OciRlimit{ kind: "RLIMIT_NOFILE"; hard: 512u64; soft: 1024u64 })
+	match ValidateIsolation(badRlim, policy) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.PolicyViolation)
+		.Ok(_) => panic "expected inverted rlimit denial"
+	}
+}
+
+@Test
+fun TestS3BlobSourceAddressingAndPresign(t: ^testing.Test) {
+	var s3Cfg = s3.S3Config.New(
+		"http://127.0.0.1:9000",
+		"us-east-1",
+		"AKIAIOSFODNN7EXAMPLE",
+		"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+	)
+	s3Cfg.pathStyle = true
+	let mirror = S3BlobSourceConfig.New(s3Cfg, "oci-registry-blobs", "v2/blobs/")
+	let digest = ComputeSha256(b"oci-layer-blob")
+	let key = MustOk(mirror.ObjectKeyForDigest(digest))
+	t.Equal(key.StartsWith("v2/blobs/sha256/"), true)
+	t.Equal(key.EndsWith(digest.hex), true)
+
+	let target = MustOk(mirror.ResolveBlobTarget(digest))
+	t.Equal(target.host, "127.0.0.1")
+	t.Equal(target.port, 9000)
+
+	let getUrl = MustOk(mirror.PresignBlobGetUrlAt(digest, 300, "20261229T120000Z"))
+	t.Equal(getUrl.Contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"), true)
+	t.Equal(getUrl.Contains("X-Amz-Signature="), true)
+
+	let putUrl = MustOk(mirror.PresignBlobPutUrlAt(digest, 300, "20261229T120000Z"))
+	t.Equal(putUrl.Contains("X-Amz-Signature="), true)
+}
+
+@Test
+fun TestEndToEndOciMicroVmLifecycle(t: ^testing.Test) {
+	// 1. Build a 2-layer OCI image (.tar.gz + .tar.zst with whiteout), verify & unpack.
+	let l1 = MustOk(PackLayerGzip([
+		tar.Entry.Dir("etc"),
+		tar.Entry.File("etc/app.conf", "mode=old\n"),
+		tar.Entry.File("etc/drop.me", "stale"),
+		tar.Entry.Dir("bin"),
+		tar.Entry.File("bin/init", "lin-init-v1"),
+	]))
+	let l2 = MustOk(PackLayerZstd([tar.Entry.File("etc/.wh.drop.me", ""), tar.Entry.File("etc/app.conf", "mode=prod\n")]))
+
+	var store = BlobStore.New()
+	let cfgDesc = store.Put(MEDIA_TYPE_IMAGE_CONFIG, b"{\"os\":\"linux\",\"architecture\":\"arm64\"}")
+	let d1 = store.Put(MEDIA_TYPE_LAYER_TAR_GZIP, l1.AsSlice())
+	let d2 = store.Put(MEDIA_TYPE_LAYER_TAR_ZSTD, l2.AsSlice())
+	let manifest = ImageManifest{
+		schemaVersion: 2
+		mediaType: MEDIA_TYPE_IMAGE_MANIFEST
+		config: cfgDesc
+		layers: [d1, d2]
+		annotations: [:]
+	}
+	let rootfs = MustOk(oci_image.UnpackManifest[BlobStore](manifest, store, UnpackLimits.Default()))
+
+	// 2. Materialize unpacked rootfs onto real `fs-bare` COW block volume & verify contents.
+	let disk = MustOk(MaterializeRootfsToFsBare(rootfs, DEFAULT_ROOTFS_BLOCKS))
+	t.Equal(disk.filesWritten, 2)
+	let appConf = String.FromBytes(MustOk(ReadRootfsDiskFile(disk, "/etc/app.conf")).AsSlice())
+	t.Equal(appConf, "mode=prod\n")
+	match ReadRootfsDiskFile(disk, "/etc/drop.me") {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.NotFound)
+		.Ok(_) => panic "expected whiteout file /etc/drop.me to be absent from fs-bare disk"
+	}
+
+	// 3. Attach real `net-bare` LoopbackNetDevice NIC & synthetic ELF64 guest init image.
+	let mac: Array[U8, 6] = [0x02u8, 0x00u8, 0x00u8, 0x10u8, 0x20u8, 0x30u8]
+	let nic = oci_rt.NewContainerLoopbackNic(mac, net_bare.DEFAULT_MTU)
+	let initElf = oci_rt.BuildSyntheticInitElf64(.Aarch64, vmm.DEFAULT_RAM_BASE, 4)
+
+	// 4. Full OCI lifecycle (Create -> Start -> State -> Kill -> Delete) on vmm.MockHypervisorBackend.
+	var mgr = oci_rt.ContainerManager[vmm.MockHypervisorBackend, fs_bare.MemoryBlockDevice, net_bare.LoopbackNetDevice].DefaultStrict()
+	var hyp = vmm.MockHypervisorBackend.New()
+	let ociCfg = OciConfig.DefaultMinimal(["/bin/init"])
+	let createOpts = ContainerCreateOptions.New("web-01", "/bundles/web-01", ociCfg)
+
+	let createdState = MustOk(mgr.Create(createOpts, var hyp, disk.device, nic, initElf.AsSlice()))
+	t.Equal(createdState.id, "web-01")
+	t.Equal(createdState.status, ContainerStatus.Created)
+	t.Equal(mgr.Count(), 1)
+	t.Equal(mgr.List().Len(), 1)
+
+	// Start with 3 exits: executes 2 MMIO magic probes (VirtIO-Blk + VirtIO-Net) + 1 IrqWindow -> stays Running!
+	let startRes = MustOk(mgr.Start("web-01", 3u64))
+	t.Equal(startRes.state.status, ContainerStatus.Running)
+	t.Equal(startRes.vmReport.mmioReads, 2u64)
+	t.Equal(startRes.vmReport.irqWindows, 1u64)
+
+	// Step 1 additional exit and poll VirtIO-Net RX while Running.
+	let stepRes = MustOk(mgr.Step("web-01", 1u64))
+	t.Equal(stepRes.state.status, ContainerStatus.Running)
+	t.Equal(stepRes.vmReport.irqWindows, 1u64)
+	t.Equal(MustOk(mgr.PollNetRx("web-01")), 0)
+
+	let runningState = MustOk(mgr.State("web-01"))
+	t.Equal(runningState.status, ContainerStatus.Running)
+	let stateJson = MustOk(mgr.StateJson("web-01"))
+	t.Equal(MustOk(ParseContainerState(stateJson)).status, ContainerStatus.Running)
+
+	// Non-force Delete while Running must fail.
+	match mgr.Delete("web-01", false) {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.InvalidState)
+		.Ok(_) => panic "expected Delete(force=false) to reject running container"
+	}
+
+	// Kill with SIGTERM -> transitions to Stopped (exit code 143).
+	let killedState = MustOk(mgr.Kill("web-01", SIGNAL_SIGTERM))
+	t.Equal(killedState.status, ContainerStatus.Stopped)
+	t.Equal(MustOk(mgr.ExitCode("web-01")), 143i32)
+	t.Equal(MustOk(mgr.LastSignal("web-01")), SIGNAL_SIGTERM)
+
+	// Delete stopped container -> destroys MicroVm and clears manager state.
+	MustOk(mgr.Delete("web-01", false))
+	t.Equal(mgr.Count(), 0)
+	match mgr.State("web-01") {
+		.Err(e) => t.Equal(e.kind, OciErrorKind.NotFound)
+		.Ok(_) => panic "expected NotFound after Delete"
+	}
+
+	// 5. Second container runs cleanly to natural HLT (exitCode == 0) and deletes cleanly.
+	let disk2 = MustOk(MaterializeRootfsToFsBare(rootfs, DEFAULT_ROOTFS_BLOCKS))
+	let nic2 = oci_rt.NewContainerLoopbackNic(mac, net_bare.DEFAULT_MTU)
+	let haltElf = oci_rt.BuildSyntheticInitElf64(.Aarch64, vmm.DEFAULT_RAM_BASE, 0)
+	var hyp2 = vmm.MockHypervisorBackend.New()
+	_ = MustOk(mgr.Create(
+		ContainerCreateOptions.New("job-02", "/bundles/job-02", ociCfg),
+		var hyp2,
+		disk2.device,
+		nic2,
+		haltElf.AsSlice(),
+	))
+	let jobRes = MustOk(mgr.Start("job-02", 16u64))
+	t.Equal(jobRes.state.status, ContainerStatus.Stopped)
+	t.Equal(jobRes.vmReport.stopReason, vmm.RunStopReason.Halted)
+	t.Equal(MustOk(mgr.ExitCode("job-02")), 0i32)
+	MustOk(mgr.Delete("job-02", false))
+	t.Equal(mgr.Count(), 0)
+}

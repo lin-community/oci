@@ -1,0 +1,172 @@
+//! Content-addressable OCI blob store and cross-target S3 registry-mirror addressing/presigning.
+
+import oci_runtime.spec
+import s3
+
+/// Abstract content-addressable blob source (in-memory store, local cache, or S3 registry mirror).
+pub trait BlobSource {
+	/// Fetches and verifies the raw blob bytes for `digest`.
+	pub fun FetchBlob(self, digest: spec.Digest) -> List[U8] ! spec.OciError
+}
+
+/// In-memory content-addressable OCI blob store indexed by canonical `sha256:` digest.
+pub struct BlobStore {
+	blobs: Map[String, List[U8]]
+}
+
+fun CloneBlobBytes(data: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(data.Len())
+	if data.Len() > 0 {
+		out.AppendSlice(data)
+	}
+	out
+}
+
+def BlobStore {
+	/// Creates an empty content-addressable `BlobStore`.
+	pub fun New() -> BlobStore {
+		BlobStore{ blobs: [:] }
+	}
+
+	/// Stores `data` under its computed `sha256:` digest and returns the `Descriptor` for `mediaType`.
+	pub fun Put(var self, mediaType: String, data: Slice[U8]) -> spec.Descriptor {
+		let desc = spec.Descriptor.FromBlob(mediaType, data)
+		self.blobs.Set(desc.digest.Canonical(), CloneBlobBytes(data))
+		desc
+	}
+
+	/// Verifies `data` matches `expected` digest before storing it.
+	pub fun PutVerified(var self, expected: spec.Digest, data: Slice[U8]) -> Unit ! spec.OciError {
+		try expected.Verify(data)
+		self.blobs.Set(expected.Canonical(), CloneBlobBytes(data))
+		.Ok(.())
+	}
+
+	/// Returns true if a blob with `digest` is stored.
+	pub fun Has(self, digest: spec.Digest) -> Bool {
+		self.blobs.Has(digest.Canonical())
+	}
+
+	/// Returns total number of stored blobs.
+	pub fun Len(self) -> I64 {
+		self.blobs.Len()
+	}
+
+	/// Returns the stored byte size of `digest`, or `.None` if absent.
+	pub fun Size(self, digest: spec.Digest) -> Option[I64] {
+		match self.blobs.Get(digest.Canonical()) {
+			.Some(b) => .Some(b.Len())
+			.None => .None
+		}
+	}
+
+	/// Returns a verified copy of the blob matching `digest`.
+	pub fun Get(self, digest: spec.Digest) -> List[U8] ! spec.OciError {
+		match self.blobs.Get(digest.Canonical()) {
+			.Some(b) => {
+				try digest.Verify(b.AsSlice())
+				.Ok(CloneBlobBytes(b.AsSlice()))
+			}
+			.None => .Err(spec.NewOciError(.NotFound, "oci.image: blob not found: " + digest.Canonical()))
+		}
+	}
+
+	/// Fetches and verifies both size and digest against `desc`.
+	pub fun GetDescriptor(self, desc: spec.Descriptor) -> List[U8] ! spec.OciError {
+		let raw = try self.Get(desc.digest)
+		try desc.VerifyBlob(raw.AsSlice())
+		.Ok(raw)
+	}
+
+	/// Removes a blob from the store. Returns true if it existed.
+	pub fun Delete(var self, digest: spec.Digest) -> Bool {
+		let key = digest.Canonical()
+		self.blobs.Delete(key)
+	}
+
+	/// Lists all canonical `sha256:` digests currently in the store.
+	pub fun ListDigests(self) -> List[String] {
+		self.blobs.Keys()
+	}
+}
+
+def BlobStore: BlobSource {
+	pub fun FetchBlob(self, digest: spec.Digest) -> List[U8] ! spec.OciError {
+		self.Get(digest)
+	}
+}
+
+/// Configuration for an S3-backed OCI registry artifact / blob mirror (works on all targets).
+pub struct S3BlobSourceConfig {
+	pub s3Config: s3.S3Config
+	pub bucket: String
+	pub keyPrefix: String
+}
+
+def S3BlobSourceConfig {
+	/// Creates an `S3BlobSourceConfig` targeting `bucket` under optional `keyPrefix` (e.g. `"v2/blobs"`).
+	pub fun New(s3Config: s3.S3Config, bucket: String, keyPrefix: String) -> S3BlobSourceConfig {
+		S3BlobSourceConfig{ s3Config: s3Config; bucket: bucket; keyPrefix: keyPrefix }
+	}
+
+	/// Computes the deterministic OCI content-addressable S3 object key:
+	/// `<prefix>/sha256/<first2>/<hex>` (OCI distribution / S3 registry layout).
+	pub fun ObjectKeyForDigest(self, digest: spec.Digest) -> String ! spec.OciError {
+		if digest.algorithm != spec.DIGEST_ALGO_SHA256 || digest.hex.Len() != spec.SHA256_HEX_LEN {
+			return .Err(spec.NewOciError(.InvalidDigest, "oci.image: invalid digest for S3 object key"))
+		}
+		let shard = digest.hex[0..2]
+		let suffix = "sha256/" + shard + "/" + digest.hex
+		if self.keyPrefix.Len() == 0 {
+			return .Ok(suffix)
+		}
+		var trimmed = self.keyPrefix
+		for trimmed.Len() > 0 && trimmed.ByteAt(trimmed.Len() - 1) == b'/' {
+			trimmed = trimmed[0..trimmed.Len() - 1]
+		}
+		for trimmed.Len() > 0 && trimmed.ByteAt(0) == b'/' {
+			trimmed = trimmed[1..trimmed.Len()]
+		}
+		if trimmed.Len() == 0 {
+			return .Ok(suffix)
+		}
+		.Ok(trimmed + "/" + suffix)
+	}
+
+	/// Resolves the concrete S3 HTTP target URL for `digest` via `s3.ResolveRequestTarget`.
+	pub fun ResolveBlobTarget(self, digest: spec.Digest) -> s3.RequestTarget ! spec.OciError {
+		let key = try self.ObjectKeyForDigest(digest)
+		match s3.ResolveRequestTarget(self.s3Config, self.bucket, key) {
+			.Ok(target) => .Ok(target)
+			.Err(e) => .Err(spec.NewOciError(.RegistryError, "oci.image: s3 target error: " + e.ToString()))
+		}
+	}
+
+	/// Generates an AWS SigV4 presigned `GET` URL for downloading blob `digest` at `amzDate`.
+	pub fun PresignBlobGetUrlAt(
+		self,
+		digest: spec.Digest,
+		expiresSeconds: I64,
+		amzDate: String,
+	) -> String ! spec.OciError {
+		let key = try self.ObjectKeyForDigest(digest)
+		match s3.PresignGetAt(self.s3Config, self.bucket, key, expiresSeconds, amzDate) {
+			.Ok(url) => .Ok(url)
+			.Err(e) => .Err(spec.NewOciError(.RegistryError, "oci.image: s3 presign GET error: " + e.ToString()))
+		}
+	}
+
+	/// Generates an AWS SigV4 presigned `PUT` URL for uploading blob `digest` at `amzDate`.
+	pub fun PresignBlobPutUrlAt(
+		self,
+		digest: spec.Digest,
+		expiresSeconds: I64,
+		amzDate: String,
+	) -> String ! spec.OciError {
+		let key = try self.ObjectKeyForDigest(digest)
+		match s3.PresignPutAt(self.s3Config, self.bucket, key, expiresSeconds, amzDate) {
+			.Ok(url) => .Ok(url)
+			.Err(e) => .Err(spec.NewOciError(.RegistryError, "oci.image: s3 presign PUT error: " + e.ToString()))
+		}
+	}
+}

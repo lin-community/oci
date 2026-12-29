@@ -1,0 +1,106 @@
+//! Strict OCI content-addressable `sha256:` digest parser, formatter, and constant-time verifier.
+
+import bytes
+import std.crypto
+
+/// Supported OCI digest algorithm identifier.
+pub const DIGEST_ALGO_SHA256: String = "sha256"
+
+/// Expected lowercase hexadecimal length for a SHA-256 digest (32 bytes = 64 hex chars).
+pub const SHA256_HEX_LEN: I64 = 64
+
+/// Validated OCI content digest (`sha256:<64-lowercase-hex>`).
+pub struct Digest {
+	pub algorithm: String
+	pub hex: String
+}
+
+fun IsLowerHexByte(b: U8) -> Bool {
+	(b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f')
+}
+
+def Digest {
+	/// Parses and strictly validates an OCI `sha256:<64-lowercase-hex>` digest string.
+	pub fun Parse(raw: String) -> Digest ! OciError {
+		let prefix = "sha256:"
+		if !raw.StartsWith(prefix) {
+			return .Err(NewOciError(.InvalidDigest, "oci.spec: digest must start with 'sha256:'"))
+		}
+		let hexPart = raw[prefix.Len()..raw.Len()]
+		if hexPart.Len() != SHA256_HEX_LEN {
+			return .Err(NewOciError(.InvalidDigest, "oci.spec: sha256 digest hex must be exactly 64 characters"))
+		}
+		var i: I64 = 0
+		for i < hexPart.Len() {
+			if !IsLowerHexByte(hexPart.ByteAt(i)) {
+				return .Err(NewOciError(.InvalidDigest, "oci.spec: sha256 digest contains non-lowercase-hex character"))
+			}
+			i += 1
+		}
+		.Ok(Digest{ algorithm: DIGEST_ALGO_SHA256; hex: hexPart })
+	}
+
+	/// Computes the `sha256:` `Digest` of raw bytes `data` using `std.crypto.Sha256` and `bytes.HexEncodeSlice`.
+	pub fun FromSha256(data: Slice[U8]) -> Digest {
+		let raw = crypto.Sha256(data)
+		Digest{
+			algorithm: DIGEST_ALGO_SHA256
+			hex: bytes.HexEncodeSlice(raw.AsSlice())
+		}
+	}
+
+	/// Computes the `sha256:` `Digest` of a `List[U8]`.
+	pub fun FromSha256Bytes(data: List[U8]) -> Digest {
+		Digest.FromSha256(data.AsSlice())
+	}
+
+	/// Verifies `data` against this expected digest using constant-time byte comparison.
+	pub fun Verify(self, data: Slice[U8]) -> Unit ! OciError {
+		if self.algorithm != DIGEST_ALGO_SHA256 || self.hex.Len() != SHA256_HEX_LEN {
+			return .Err(NewOciError(.InvalidDigest, "oci.spec: unsupported or malformed digest"))
+		}
+		let expectedRaw = match bytes.HexDecode(self.hex) {
+			.Ok(raw) => raw
+			.Err(_) => return .Err(NewOciError(.InvalidDigest, "oci.spec: invalid digest hex bytes"))
+		}
+		let actual = crypto.Sha256(data)
+		if !crypto.ConstantTimeEq(expectedRaw.AsSlice(), actual.AsSlice()) {
+			let actualHex = bytes.HexEncodeSlice(actual.AsSlice())
+			return .Err(NewOciError(
+				.DigestMismatch,
+				"oci.spec: sha256 digest mismatch (expected sha256:" + self.hex + ", got sha256:" + actualHex + ")",
+			))
+		}
+		.Ok(.())
+	}
+
+	/// Returns the canonical OCI digest string (`sha256:<hex>`).
+	pub fun Canonical(self) -> String {
+		self.algorithm + ":" + self.hex
+	}
+}
+
+def Digest: Eq, ToString {
+	pub fun Eq(self, other: Digest) -> Bool {
+		self.algorithm == other.algorithm && self.hex == other.hex
+	}
+
+	pub fun ToString(self) -> String {
+		self.Canonical()
+	}
+}
+
+/// Parses a `sha256:` digest string.
+pub fun ParseDigest(raw: String) -> Digest ! OciError {
+	Digest.Parse(raw)
+}
+
+/// Computes the `sha256:` digest of `data`.
+pub fun ComputeSha256(data: Slice[U8]) -> Digest {
+	Digest.FromSha256(data)
+}
+
+/// Verifies `data` matches `expected` in constant time.
+pub fun VerifySha256(expected: Digest, data: Slice[U8]) -> Unit ! OciError {
+	expected.Verify(data)
+}

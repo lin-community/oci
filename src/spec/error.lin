@@ -1,0 +1,94 @@
+//! Structured error taxonomy shared across all `oci-runtime` layers.
+
+/// Categorized error kinds for `OciError`.
+pub enum OciErrorKind {
+	InvalidSpec
+	InvalidDigest
+	DigestMismatch
+	InvalidArchive
+	DecompressFailed
+	PathTraversal
+	SymlinkEscape
+	LimitExceeded
+	PolicyViolation
+	NotFound
+	AlreadyExists
+	InvalidState
+	HypervisorError
+	StorageError
+	RegistryError
+}
+
+def OciErrorKind: Eq, ToString {
+	pub fun Eq(self, other: OciErrorKind) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun Code(self) -> U8 {
+		match self {
+			.InvalidSpec => 0u8
+			.InvalidDigest => 1u8
+			.DigestMismatch => 2u8
+			.InvalidArchive => 3u8
+			.DecompressFailed => 4u8
+			.PathTraversal => 5u8
+			.SymlinkEscape => 6u8
+			.LimitExceeded => 7u8
+			.PolicyViolation => 8u8
+			.NotFound => 9u8
+			.AlreadyExists => 10u8
+			.InvalidState => 11u8
+			.HypervisorError => 12u8
+			.StorageError => 13u8
+			.RegistryError => 14u8
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidSpec => "InvalidSpec"
+			.InvalidDigest => "InvalidDigest"
+			.DigestMismatch => "DigestMismatch"
+			.InvalidArchive => "InvalidArchive"
+			.DecompressFailed => "DecompressFailed"
+			.PathTraversal => "PathTraversal"
+			.SymlinkEscape => "SymlinkEscape"
+			.LimitExceeded => "LimitExceeded"
+			.PolicyViolation => "PolicyViolation"
+			.NotFound => "NotFound"
+			.AlreadyExists => "AlreadyExists"
+			.InvalidState => "InvalidState"
+			.HypervisorError => "HypervisorError"
+			.StorageError => "StorageError"
+			.RegistryError => "RegistryError"
+		}
+	}
+}
+
+/// Structured error returned by all fallible `oci-runtime` operations.
+pub struct OciError {
+	pub kind: OciErrorKind
+	pub message: String
+}
+
+def OciError {
+	/// Constructs a new `OciError`.
+	pub fun New(kind: OciErrorKind, message: String) -> OciError {
+		OciError{ kind: kind; message: message }
+	}
+}
+
+def OciError: Eq, ToString {
+	pub fun Eq(self, other: OciError) -> Bool {
+		self.kind == other.kind && self.message == other.message
+	}
+
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+/// Convenience constructor for `OciError`.
+pub fun NewOciError(kind: OciErrorKind, message: String) -> OciError {
+	OciError.New(kind, message)
+}

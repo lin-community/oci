@@ -1,0 +1,215 @@
+//! Bridges unpacked OCI rootfs trees (`oci_runtime.image.UnpackedRootfs`) onto a formatted
+//! `fs-bare` COW block device (`fs_bare.MemoryBlockDevice`) and provides `net-bare` virtual NIC
+//! and minimal ELF64 init-image helpers for `vmm.MicroVm`.
+
+import fs_bare
+import net_bare
+import oci_runtime.image
+import oci_runtime.spec
+import vmm
+import vmm.backend as vmm_backend
+import vmm.virtio as vmm_virtio
+
+/// Default block count for an in-memory `fs-bare` rootfs disk (64 x 4 KiB = 256 KiB).
+pub const DEFAULT_ROOTFS_BLOCKS: I64 = 64
+
+/// Formatted `fs-bare` rootfs disk keeping its backing byte storage alive alongside `MemoryBlockDevice`.
+pub struct RootfsDisk {
+	backing: List[U8]
+	pub device: fs_bare.MemoryBlockDevice
+	pub blockCount: I64
+	pub dirsCreated: I64
+	pub filesWritten: I64
+	pub bytesWritten: I64
+}
+
+fun CountPathSlashes(p: String) -> I64 {
+	var c: I64 = 0
+	var i: I64 = 0
+	for i < p.Len() {
+		if p.ByteAt(i) == b'/' {
+			c += 1
+		}
+		i += 1
+	}
+	c
+}
+
+fun SortPathsByDepth(paths: List[String]) -> List[String] {
+	let out = List[String].WithCapacity(paths.Len())
+	var i: I64 = 0
+	for i < paths.Len() {
+		out.Push(paths[i])
+		i += 1
+	}
+	// Simple deterministic insertion sort by slash depth, then lexicographically.
+	i = 1
+	for i < out.Len() {
+		let cur = out[i]
+		let curDepth = CountPathSlashes(cur)
+		var j = i - 1
+		for j >= 0 {
+			let prev = out[j]
+			let prevDepth = CountPathSlashes(prev)
+			if prevDepth > curDepth || (prevDepth == curDepth && prev > cur) {
+				out[j + 1] = prev
+				j -= 1
+			} else {
+				break
+			}
+		}
+		out[j + 1] = cur
+		i += 1
+	}
+	out
+}
+
+/// Materializes directories and regular files from `rootfs` into a freshly formatted
+/// `fs-bare` dual-slot COW block volume (`fs_bare.MemoryBlockDevice`) suitable for `vmm.MicroVm`.
+pub fun MaterializeRootfsToFsBare(rootfs: image.UnpackedRootfs, blockCount: I64) -> RootfsDisk ! spec.OciError {
+	let blocks = if blockCount < fs_bare.MIN_VOLUME_BLOCKS {
+		DEFAULT_ROOTFS_BLOCKS
+	} else {
+		blockCount
+	}
+	let totalBytes = blocks * fs_bare.FS_BLOCK_SIZE
+	let backing = List[U8].WithCapacity(totalBytes)
+	var z: I64 = 0
+	for z < totalBytes {
+		backing.Push(0u8)
+		z += 1
+	}
+	var dev = match fs_bare.MemoryBlockDevice.New(backing.AsSlice(), fs_bare.FS_BLOCK_SIZE) {
+		.Ok(d) => d
+		.Err(e) => return .Err(spec.NewOciError(.StorageError, "oci.runtime: fs-bare device init failed: " + e.ToString()))
+	}
+	var fs = match fs_bare.FsBare.Format[fs_bare.MemoryBlockDevice](var dev) {
+		.Ok(f) => f
+		.Err(e) => return .Err(spec.NewOciError(.StorageError, "oci.runtime: fs-bare format failed: " + e.ToString()))
+	}
+
+	let sorted = SortPathsByDepth(rootfs.ListPaths())
+	var dirsCreated: I64 = 0
+	var filesWritten: I64 = 0
+	var bytesWritten: I64 = 0
+
+	// Pass 1: create directories shallowest-first.
+	var i: I64 = 0
+	for i < sorted.Len() {
+		let rel = sorted[i]
+		match rootfs.GetEntry(rel) {
+			.Some(entry) => {
+				if entry.kind == .Directory {
+					let abs = "/" + rel
+					match fs.Mkdir[fs_bare.MemoryBlockDevice](var dev, abs.Bytes()) {
+						.Ok(_) => {
+							dirsCreated += 1
+						}
+						.Err(e) => {
+							if e.kind != .AlreadyExists {
+								return .Err(spec.NewOciError(
+									.StorageError,
+									"oci.runtime: fs-bare mkdir '" + abs + "' failed: " + e.ToString(),
+								))
+							}
+						}
+					}
+				}
+			}
+			.None => {}
+		}
+		i += 1
+	}
+
+	// Pass 2: create & write regular files.
+	i = 0
+	for i < sorted.Len() {
+		let rel = sorted[i]
+		match rootfs.GetEntry(rel) {
+			.Some(entry) => {
+				if entry.kind == .Regular {
+					let abs = "/" + rel
+					match fs.CreateFile[fs_bare.MemoryBlockDevice](var dev, abs.Bytes()) {
+						.Ok(_) => {}
+						.Err(e) => return .Err(spec.NewOciError(
+							.StorageError,
+							"oci.runtime: fs-bare create '" + abs + "' failed: " + e.ToString(),
+						))
+					}
+					if entry.data.Len() > 0 {
+						match fs.WriteFile[fs_bare.MemoryBlockDevice](var dev, abs.Bytes(), 0, entry.data.AsSlice()) {
+							.Ok(n) => {
+								bytesWritten += n
+							}
+							.Err(e) => return .Err(spec.NewOciError(
+								.StorageError,
+								"oci.runtime: fs-bare write '" + abs + "' failed: " + e.ToString(),
+							))
+						}
+					}
+					filesWritten += 1
+				}
+			}
+			.None => {}
+		}
+		i += 1
+	}
+
+	.Ok(RootfsDisk{
+		backing: backing
+		device: dev
+		blockCount: blocks
+		dirsCreated: dirsCreated
+		filesWritten: filesWritten
+		bytesWritten: bytesWritten
+	})
+}
+
+/// Mounts `disk.device` via `fs_bare.FsBare.Mount` and reads the full file at `absPath`.
+pub fun ReadRootfsDiskFile(disk: RootfsDisk, absPath: String) -> List[U8] ! spec.OciError {
+	let fs = match fs_bare.FsBare.Mount[fs_bare.MemoryBlockDevice](disk.device) {
+		.Ok(f) => f
+		.Err(e) => return .Err(spec.NewOciError(.StorageError, "oci.runtime: fs-bare mount failed: " + e.ToString()))
+	}
+	let st = match fs.Stat(absPath.Bytes()) {
+		.Ok(s) => s
+		.Err(e) => return .Err(spec.NewOciError(.NotFound, "oci.runtime: fs-bare stat '" + absPath + "' failed: " + e.ToString()))
+	}
+	let sz = st.size as I64
+	let buf = List[U8].WithCapacity(sz)
+	var i: I64 = 0
+	for i < sz {
+		buf.Push(0u8)
+		i += 1
+	}
+	if sz > 0 {
+		match fs.ReadFile[fs_bare.MemoryBlockDevice](disk.device, absPath.Bytes(), 0, buf.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(spec.NewOciError(.StorageError, "oci.runtime: fs-bare read '" + absPath + "' failed: " + e.ToString()))
+		}
+	}
+	.Ok(buf)
+}
+
+/// Creates a virtual `net_bare.LoopbackNetDevice` NIC for attaching to a container's `vmm.MicroVm`.
+pub fun NewContainerLoopbackNic(mac: Array[U8, 6], mtu: I64) -> net_bare.LoopbackNetDevice {
+	net_bare.LoopbackNetDevice.New(mac, mtu)
+}
+
+/// Builds a deterministic minimal ELF64 synthetic guest init image for `vmm.MockHypervisorBackend`.
+/// Probes VirtIO-Blk and VirtIO-Net MMIO magic registers; when `stayRunningExits > 0`, emits
+/// `stayRunningExits` `IrqWindow` exits before `HLT` so callers can observe `.Running` and issue `Kill`.
+pub fun BuildSyntheticInitElf64(arch: vmm_backend.Arch, loadGpa: U64, stayRunningExits: I64) -> List[U8] {
+	let code: List[U8] = []
+	// Probe VirtIO-Blk magic register (0x74726976) into r1.
+	vmm.EncodeMockInsn(code, vmm.MOCK_OP_MMIO_READ, 4u8, 1u8, 0u8, 0u32, vmm_virtio.BLK_MMIO_BASE)
+	// Probe VirtIO-Net magic register into r2.
+	vmm.EncodeMockInsn(code, vmm.MOCK_OP_MMIO_READ, 4u8, 2u8, 0u8, 0u32, vmm_virtio.NET_MMIO_BASE)
+	var i: I64 = 0
+	for i < stayRunningExits {
+		vmm.EncodeMockInsn(code, vmm.MOCK_OP_IRQ_WINDOW, 0u8, 0u8, 0u8, 0u32, 0u64)
+		i += 1
+	}
+	vmm.EncodeMockInsn(code, vmm.MOCK_OP_HLT, 0u8, 0u8, 0u8, 0u32, 0u64)
+	vmm.BuildMinimalElf64(arch, loadGpa, loadGpa, code.AsSlice(), 4096u64)
+}

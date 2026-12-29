@@ -1,0 +1,58 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import tar
+
+fun BenchMustOk[T, E](res: T ! E) -> T where E: ToString {
+	match res {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+}
+
+fun BuildBenchLayerEntries() -> List[tar.Entry] {
+	[
+		tar.Entry.Dir("etc"),
+		tar.Entry.File("etc/os-release", #"NAME="Lin OCI"\#nVERSION="0.1.0"\#nID=lin\#n"#),
+		tar.Entry.File("etc/hosts", "127.0.0.1 localhost\n::1 localhost\n"),
+		tar.Entry.Dir("app"),
+		tar.Entry.File("app/config.json", #"{"port":8080,"workers":4,"readonly":true}"#),
+		tar.Entry.File("app/readme.txt", "Lightweight pure-Lin OCI microVM container rootfs payload.\n"),
+	]
+}
+
+@Bench
+fun BenchOciSpecParseValidate(b: ^testing.Bench) {
+	let cfgJson = OciConfig.DefaultMinimal(["/bin/init"]).ToJson()
+	let policy = IsolationPolicy.DefaultStrict()
+	b.SetBytes(cfgJson.Len())
+	b.Iter { =>
+		let cfg = BenchMustOk(ParseOciConfig(cfgJson))
+		let rep = BenchMustOk(ValidateIsolation(cfg, policy))
+		b.Keep(rep.effectiveMemoryBytes)
+	}
+}
+
+@Bench
+fun BenchLayerUnpackGzip(b: ^testing.Bench) {
+	let gzLayer = BenchMustOk(PackLayerGzip(BuildBenchLayerEntries()))
+	let limits = UnpackLimits.Default()
+	b.SetBytes(gzLayer.Len())
+	b.Iter { =>
+		var rootfs = UnpackedRootfs.New()
+		let stats = BenchMustOk(rootfs.ApplyLayerBytes(gzLayer, MEDIA_TYPE_LAYER_TAR_GZIP, limits))
+		b.Keep(stats.uncompressedTarBytes)
+	}
+}
+
+@Bench
+fun BenchLayerUnpackZstd(b: ^testing.Bench) {
+	let zstLayer = BenchMustOk(PackLayerZstd(BuildBenchLayerEntries()))
+	let limits = UnpackLimits.Default()
+	b.SetBytes(zstLayer.Len())
+	b.Iter { =>
+		var rootfs = UnpackedRootfs.New()
+		let stats = BenchMustOk(rootfs.ApplyLayerBytes(zstLayer, MEDIA_TYPE_LAYER_TAR_ZSTD, limits))
+		b.Keep(stats.uncompressedTarBytes)
+	}
+}

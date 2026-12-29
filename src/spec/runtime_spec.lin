@@ -1,0 +1,847 @@
+//! OCI Runtime Specification v1.0 / v1.2 data model, JSON codec (`std.json`), and structural validator.
+
+import std.json
+
+/// OCI Runtime Spec 1.0.2 version string.
+pub const OCI_RUNTIME_VERSION_1_0: String = "1.0.2"
+
+/// OCI Runtime Spec 1.2.0 version string.
+pub const OCI_RUNTIME_VERSION_1_2: String = "1.2.0"
+
+/// Container root filesystem configuration (`config.json` `root`).
+pub struct OciRoot {
+	pub path: String
+	pub readonly: Bool
+}
+
+/// Container process user/group identity (`process.user`).
+pub struct OciUser {
+	pub uid: I64
+	pub gid: I64
+	pub additionalGids: List[I64]
+}
+
+/// Linux POSIX capability sets (`process.capabilities`).
+pub struct OciCapabilities {
+	pub bounding: List[String]
+	pub effective: List[String]
+	pub inheritable: List[String]
+	pub permitted: List[String]
+	pub ambient: List[String]
+}
+
+def OciCapabilities {
+	/// Returns an empty capability set (all capabilities dropped).
+	pub fun Empty() -> OciCapabilities {
+		OciCapabilities{
+			bounding: []
+			effective: []
+			inheritable: []
+			permitted: []
+			ambient: []
+		}
+	}
+
+	/// Returns the minimal safe default capability set (`CAP_NET_BIND_SERVICE` only).
+	pub fun MinimalSafe() -> OciCapabilities {
+		OciCapabilities{
+			bounding: ["CAP_NET_BIND_SERVICE"]
+			effective: ["CAP_NET_BIND_SERVICE"]
+			inheritable: []
+			permitted: ["CAP_NET_BIND_SERVICE"]
+			ambient: []
+		}
+	}
+}
+
+/// POSIX resource limit entry (`process.rlimits[]`).
+pub struct OciRlimit {
+	pub kind: String
+	pub hard: U64
+	pub soft: U64
+}
+
+/// Container init process specification (`config.json` `process`).
+pub struct OciProcess {
+	pub terminal: Bool
+	pub user: OciUser
+	pub args: List[String]
+	pub env: List[String]
+	pub cwd: String
+	pub capabilities: OciCapabilities
+	pub rlimits: List[OciRlimit]
+	pub noNewPrivileges: Bool
+}
+
+/// Container mount specification (`config.json` `mounts[]`).
+pub struct OciMount {
+	pub destination: String
+	pub kind: String
+	pub source: String
+	pub options: List[String]
+}
+
+/// Linux namespace entry (`linux.namespaces[]`).
+pub struct OciNamespace {
+	pub kind: String
+	pub path: String
+}
+
+/// Linux cgroup memory limits (`linux.resources.memory`).
+pub struct OciMemoryResources {
+	pub limit: I64
+	pub reservation: I64
+	pub swap: I64
+}
+
+/// Linux cgroup CPU limits (`linux.resources.cpu`).
+pub struct OciCpuResources {
+	pub shares: U64
+	pub quota: I64
+	pub period: U64
+	pub cpus: String
+}
+
+/// Linux cgroup PIDs limit (`linux.resources.pids`).
+pub struct OciPidsResources {
+	pub limit: I64
+}
+
+/// Linux cgroup resource constraints (`linux.resources`).
+pub struct OciResources {
+	pub memory: OciMemoryResources
+	pub cpu: OciCpuResources
+	pub pids: OciPidsResources
+}
+
+/// Linux seccomp syscall filter rule (`linux.seccomp.syscalls[]`).
+pub struct OciSeccompSyscall {
+	pub names: List[String]
+	pub action: String
+}
+
+/// Linux seccomp profile (`linux.seccomp`).
+pub struct OciSeccomp {
+	pub defaultAction: String
+	pub architectures: List[String]
+	pub syscalls: List[OciSeccompSyscall]
+}
+
+/// Linux-specific runtime settings (`config.json` `linux`).
+pub struct OciLinux {
+	pub namespaces: List[OciNamespace]
+	pub cgroupsPath: String
+	pub resources: OciResources
+	pub maskedPaths: List[String]
+	pub readonlyPaths: List[String]
+	pub seccomp: Option[OciSeccomp]
+}
+
+/// Top-level OCI Runtime Specification (`config.json`).
+pub struct OciConfig {
+	pub ociVersion: String
+	pub hostname: String
+	pub root: OciRoot
+	pub process: OciProcess
+	pub mounts: List[OciMount]
+	pub linux: OciLinux
+	pub annotations: Map[String, String]
+}
+
+/// Container lifecycle status per OCI Runtime Spec §State.
+pub enum ContainerStatus {
+	Creating
+	Created
+	Running
+	Stopped
+}
+
+def ContainerStatus: Eq, ToString {
+	pub fun Eq(self, other: ContainerStatus) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun Code(self) -> U8 {
+		match self {
+			.Creating => 0u8
+			.Created => 1u8
+			.Running => 2u8
+			.Stopped => 3u8
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Creating => "creating"
+			.Created => "created"
+			.Running => "running"
+			.Stopped => "stopped"
+		}
+	}
+}
+
+/// Parses an OCI status string (`creating`, `created`, `running`, `stopped`).
+pub fun ParseContainerStatus(raw: String) -> ContainerStatus ! OciError {
+	if raw == "creating" {
+		return .Ok(.Creating)
+	}
+	if raw == "created" {
+		return .Ok(.Created)
+	}
+	if raw == "running" {
+		return .Ok(.Running)
+	}
+	if raw == "stopped" {
+		return .Ok(.Stopped)
+	}
+	.Err(NewOciError(.InvalidSpec, "oci.spec: unknown container status '" + raw + "'"))
+}
+
+/// OCI Runtime Spec Container State JSON representation.
+pub struct ContainerState {
+	pub ociVersion: String
+	pub id: String
+	pub status: ContainerStatus
+	pub pid: I64
+	pub bundle: String
+	pub annotations: Map[String, String]
+}
+
+// --- JSON Helpers ---
+
+fun ParseStringList(val: json.Value, field: String) -> List[String] ! OciError {
+	let arr = match val.AsArr() {
+		.Some(a) => a
+		.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: '" + field + "' must be a JSON array"))
+	}
+	let out = List[String].WithCapacity(arr.Len())
+	var i: I64 = 0
+	for i < arr.Len() {
+		match arr[i].AsStr() {
+			.Some(s) => out.Push(s)
+			.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: '" + field + "' elements must be strings"))
+		}
+		i += 1
+	}
+	.Ok(out)
+}
+
+fun ParseOptionalStringList(obj: json.Value, key: String) -> List[String] ! OciError {
+	match obj.Get(key) {
+		.None => .Ok([])
+		.Some(v) => match v {
+			.Null => .Ok([])
+			_ => ParseStringList(v, key)
+		}
+	}
+}
+
+fun ParseOptionalI64List(obj: json.Value, key: String) -> List[I64] ! OciError {
+	match obj.Get(key) {
+		.None => .Ok([])
+		.Some(v) => match v {
+			.Null => .Ok([])
+			.Arr(arr) => {
+				let out = List[I64].WithCapacity(arr.Len())
+				var i: I64 = 0
+				for i < arr.Len() {
+					match arr[i].AsInt() {
+						.Some(n) => out.Push(n)
+						.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: '" + key + "' elements must be integers"))
+					}
+					i += 1
+				}
+				.Ok(out)
+			}
+			_ => .Err(NewOciError(.InvalidSpec, "oci.spec: '" + key + "' must be a JSON array"))
+		}
+	}
+}
+
+fun ParseStringMap(obj: json.Value, key: String) -> Map[String, String] ! OciError {
+	let out: Map[String, String] = [:]
+	match obj.Get(key) {
+		.None => .Ok(out)
+		.Some(v) => match v {
+			.Null => .Ok(out)
+			.Obj(entries) => {
+				let keys = entries.Keys()
+				var i: I64 = 0
+				for i < keys.Len() {
+					let k = keys[i]
+					match entries.Get(k) {
+						.Some(ev) => match ev.AsStr() {
+							.Some(s) => out.Set(k, s)
+							.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: '" + key + "' values must be strings"))
+						}
+						.None => {}
+					}
+					i += 1
+				}
+				.Ok(out)
+			}
+			_ => .Err(NewOciError(.InvalidSpec, "oci.spec: '" + key + "' must be a JSON object"))
+		}
+	}
+}
+
+fun StringListToJson(items: List[String]) -> json.Value {
+	let arr = List[json.Value].WithCapacity(items.Len())
+	var i: I64 = 0
+	for i < items.Len() {
+		arr.Push(.Str(items[i]))
+		i += 1
+	}
+	.Arr(arr)
+}
+
+fun I64ListToJson(items: List[I64]) -> json.Value {
+	let arr = List[json.Value].WithCapacity(items.Len())
+	var i: I64 = 0
+	for i < items.Len() {
+		arr.Push(.Int(items[i]))
+		i += 1
+	}
+	.Arr(arr)
+}
+
+fun StringMapToJson(entries: Map[String, String]) -> json.Value {
+	let obj: Map[String, json.Value] = [:]
+	let keys = entries.Keys()
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		obj.Set(k, .Str(entries.GetOr(k, "")))
+		i += 1
+	}
+	.Obj(obj)
+}
+
+def OciConfig {
+	/// Builds a hardened OCI Runtime Spec v1.2 configuration suitable for microVM containers.
+	pub fun DefaultMinimal(args: List[String]) -> OciConfig {
+		let seccomp = OciSeccomp{
+			defaultAction: "SCMP_ACT_ERRNO"
+			architectures: ["SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"]
+			syscalls: [
+				OciSeccompSyscall{
+					names: [
+						"read", "write", "close", "exit", "exit_group", "brk", "mmap", "munmap",
+						"futex",
+					]
+					action: "SCMP_ACT_ALLOW"
+				},
+			]
+		}
+		OciConfig{
+			ociVersion: OCI_RUNTIME_VERSION_1_2
+			hostname: "lin-container"
+			root: OciRoot{ path: "rootfs"; readonly: true }
+			process: OciProcess{
+				terminal: false
+				user: OciUser{ uid: 1000; gid: 1000; additionalGids: [] }
+				args: args
+				env: ["PATH=/usr/bin:/bin"]
+				cwd: "/"
+				capabilities: OciCapabilities.MinimalSafe()
+				rlimits: [OciRlimit{ kind: "RLIMIT_NOFILE"; hard: 1024u64; soft: 1024u64 }]
+				noNewPrivileges: true
+			}
+			mounts: [
+				OciMount{
+					destination: "/proc"
+					kind: "proc"
+					source: "proc"
+					options: ["nosuid", "noexec", "nodev"]
+				},
+				OciMount{
+					destination: "/tmp"
+					kind: "tmpfs"
+					source: "tmpfs"
+					options: ["nosuid", "nodev", "mode=1777"]
+				},
+			]
+			linux: OciLinux{
+				namespaces: [
+					OciNamespace{ kind: "pid"; path: "" },
+					OciNamespace{ kind: "network"; path: "" },
+					OciNamespace{ kind: "ipc"; path: "" },
+					OciNamespace{ kind: "uts"; path: "" },
+					OciNamespace{ kind: "mount"; path: "" },
+				]
+				cgroupsPath: "/lin-oci/default"
+				resources: OciResources{
+					memory: OciMemoryResources{
+						limit: 64 * 1024 * 1024
+						reservation: 16 * 1024 * 1024
+						swap: 64 * 1024 * 1024
+					}
+					cpu: OciCpuResources{
+						shares: 512u64
+						quota: 100000
+						period: 100000u64
+						cpus: "0"
+					}
+					pids: OciPidsResources{ limit: 64 }
+				}
+				maskedPaths: ["/proc/kcore", "/proc/keys", "/sys/firmware"]
+				readonlyPaths: ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys"]
+				seccomp: .Some(seccomp)
+			}
+			annotations: [:]
+		}
+	}
+
+	/// Serializes this `OciConfig` into OCI `config.json` via `std.json`.
+	pub fun ToJson(self) -> String {
+		let rootObj: Map[String, json.Value] = [:]
+		rootObj.Set("path", .Str(self.root.path))
+		rootObj.Set("readonly", .Bool(self.root.readonly))
+
+		let userObj: Map[String, json.Value] = [:]
+		userObj.Set("uid", .Int(self.process.user.uid))
+		userObj.Set("gid", .Int(self.process.user.gid))
+		if self.process.user.additionalGids.Len() > 0 {
+			userObj.Set("additionalGids", I64ListToJson(self.process.user.additionalGids))
+		}
+
+		let capsObj: Map[String, json.Value] = [:]
+		capsObj.Set("bounding", StringListToJson(self.process.capabilities.bounding))
+		capsObj.Set("effective", StringListToJson(self.process.capabilities.effective))
+		capsObj.Set("inheritable", StringListToJson(self.process.capabilities.inheritable))
+		capsObj.Set("permitted", StringListToJson(self.process.capabilities.permitted))
+		capsObj.Set("ambient", StringListToJson(self.process.capabilities.ambient))
+
+		let rlimArr = List[json.Value].WithCapacity(self.process.rlimits.Len())
+		var i: I64 = 0
+		for i < self.process.rlimits.Len() {
+			let rl = self.process.rlimits[i]
+			let ro: Map[String, json.Value] = [:]
+			ro.Set("type", .Str(rl.kind))
+			ro.Set("hard", .Int(rl.hard as I64))
+			ro.Set("soft", .Int(rl.soft as I64))
+			rlimArr.Push(.Obj(ro))
+			i += 1
+		}
+
+		let procObj: Map[String, json.Value] = [:]
+		procObj.Set("terminal", .Bool(self.process.terminal))
+		procObj.Set("user", .Obj(userObj))
+		procObj.Set("args", StringListToJson(self.process.args))
+		procObj.Set("env", StringListToJson(self.process.env))
+		procObj.Set("cwd", .Str(self.process.cwd))
+		procObj.Set("capabilities", .Obj(capsObj))
+		procObj.Set("rlimits", .Arr(rlimArr))
+		procObj.Set("noNewPrivileges", .Bool(self.process.noNewPrivileges))
+
+		let mountArr = List[json.Value].WithCapacity(self.mounts.Len())
+		i = 0
+		for i < self.mounts.Len() {
+			let m = self.mounts[i]
+			let mo: Map[String, json.Value] = [:]
+			mo.Set("destination", .Str(m.destination))
+			mo.Set("type", .Str(m.kind))
+			mo.Set("source", .Str(m.source))
+			mo.Set("options", StringListToJson(m.options))
+			mountArr.Push(.Obj(mo))
+			i += 1
+		}
+
+		let nsArr = List[json.Value].WithCapacity(self.linux.namespaces.Len())
+		i = 0
+		for i < self.linux.namespaces.Len() {
+			let ns = self.linux.namespaces[i]
+			let nso: Map[String, json.Value] = [:]
+			nso.Set("type", .Str(ns.kind))
+			if ns.path != "" {
+				nso.Set("path", .Str(ns.path))
+			}
+			nsArr.Push(.Obj(nso))
+			i += 1
+		}
+
+		let memObj: Map[String, json.Value] = [:]
+		memObj.Set("limit", .Int(self.linux.resources.memory.limit))
+		memObj.Set("reservation", .Int(self.linux.resources.memory.reservation))
+		memObj.Set("swap", .Int(self.linux.resources.memory.swap))
+
+		let cpuObj: Map[String, json.Value] = [:]
+		cpuObj.Set("shares", .Int(self.linux.resources.cpu.shares as I64))
+		cpuObj.Set("quota", .Int(self.linux.resources.cpu.quota))
+		cpuObj.Set("period", .Int(self.linux.resources.cpu.period as I64))
+		if self.linux.resources.cpu.cpus != "" {
+			cpuObj.Set("cpus", .Str(self.linux.resources.cpu.cpus))
+		}
+
+		let pidsObj: Map[String, json.Value] = [:]
+		pidsObj.Set("limit", .Int(self.linux.resources.pids.limit))
+
+		let resObj: Map[String, json.Value] = [:]
+		resObj.Set("memory", .Obj(memObj))
+		resObj.Set("cpu", .Obj(cpuObj))
+		resObj.Set("pids", .Obj(pidsObj))
+
+		let linuxObj: Map[String, json.Value] = [:]
+		linuxObj.Set("namespaces", .Arr(nsArr))
+		if self.linux.cgroupsPath != "" {
+			linuxObj.Set("cgroupsPath", .Str(self.linux.cgroupsPath))
+		}
+		linuxObj.Set("resources", .Obj(resObj))
+		linuxObj.Set("maskedPaths", StringListToJson(self.linux.maskedPaths))
+		linuxObj.Set("readonlyPaths", StringListToJson(self.linux.readonlyPaths))
+		match self.linux.seccomp {
+			.Some(sc) => {
+				let scObj: Map[String, json.Value] = [:]
+				scObj.Set("defaultAction", .Str(sc.defaultAction))
+				scObj.Set("architectures", StringListToJson(sc.architectures))
+				let scCalls = List[json.Value].WithCapacity(sc.syscalls.Len())
+				var j: I64 = 0
+				for j < sc.syscalls.Len() {
+					let rule = sc.syscalls[j]
+					let ro: Map[String, json.Value] = [:]
+					ro.Set("names", StringListToJson(rule.names))
+					ro.Set("action", .Str(rule.action))
+					scCalls.Push(.Obj(ro))
+					j += 1
+				}
+				scObj.Set("syscalls", .Arr(scCalls))
+				linuxObj.Set("seccomp", .Obj(scObj))
+			}
+			.None => {}
+		}
+
+		let top: Map[String, json.Value] = [:]
+		top.Set("ociVersion", .Str(self.ociVersion))
+		if self.hostname != "" {
+			top.Set("hostname", .Str(self.hostname))
+		}
+		top.Set("root", .Obj(rootObj))
+		top.Set("process", .Obj(procObj))
+		top.Set("mounts", .Arr(mountArr))
+		top.Set("linux", .Obj(linuxObj))
+		if self.annotations.Len() > 0 {
+			top.Set("annotations", StringMapToJson(self.annotations))
+		}
+		json.Value.Obj(top).Stringify()
+	}
+}
+
+/// Parses an OCI Runtime Spec `config.json` document using `std.json`.
+pub fun ParseOciConfig(jsonStr: String) -> OciConfig ! OciError {
+	let doc = match json.Parse(jsonStr) {
+		.Ok(v) => v
+		.Err(e) => return .Err(NewOciError(.InvalidSpec, "oci.spec: invalid config JSON: " + e.ToString()))
+	}
+	let ociVersion = match doc.GetStr("ociVersion") {
+		.Some(s) => s
+		.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: missing required string 'ociVersion'"))
+	}
+	let hostname = doc.GetStr("hostname") ?? ""
+
+	let rootVal = match doc.Get("root") {
+		.Some(v) => v
+		.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: missing required object 'root'"))
+	}
+	let rootPath = match rootVal.GetStr("path") {
+		.Some(s) => s
+		.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: missing required string 'root.path'"))
+	}
+	let rootReadonly = rootVal.GetBool("readonly") ?? false
+
+	let procVal = match doc.Get("process") {
+		.Some(v) => v
+		.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: missing required object 'process'"))
+	}
+	let terminal = procVal.GetBool("terminal") ?? false
+	let cwd = procVal.GetStr("cwd") ?? "/"
+	let args = try ParseOptionalStringList(procVal, "args")
+	let env = try ParseOptionalStringList(procVal, "env")
+	let noNewPriv = procVal.GetBool("noNewPrivileges") ?? false
+
+	var uid: I64 = 0
+	var gid: I64 = 0
+	var addGids: List[I64] = []
+	match procVal.Get("user") {
+		.Some(uVal) => {
+			uid = uVal.GetInt("uid") ?? 0
+			gid = uVal.GetInt("gid") ?? 0
+			addGids = try ParseOptionalI64List(uVal, "additionalGids")
+		}
+		.None => {}
+	}
+
+	var caps = OciCapabilities.Empty()
+	match procVal.Get("capabilities") {
+		.Some(cVal) => {
+			caps = OciCapabilities{
+				bounding: try ParseOptionalStringList(cVal, "bounding")
+				effective: try ParseOptionalStringList(cVal, "effective")
+				inheritable: try ParseOptionalStringList(cVal, "inheritable")
+				permitted: try ParseOptionalStringList(cVal, "permitted")
+				ambient: try ParseOptionalStringList(cVal, "ambient")
+			}
+		}
+		.None => {}
+	}
+
+	let rlimits: List[OciRlimit] = []
+	match procVal.GetArr("rlimits") {
+		.Some(arr) => {
+			var i: I64 = 0
+			for i < arr.Len() {
+				let item = arr[i]
+				let rKind = match item.GetStr("type") {
+					.Some(s) => s
+					.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: rlimit missing 'type'"))
+				}
+				let hard = item.GetInt("hard") ?? -1
+				let soft = item.GetInt("soft") ?? -1
+				if hard < 0 || soft < 0 {
+					return .Err(NewOciError(.InvalidSpec, "oci.spec: rlimit hard/soft must be non-negative"))
+				}
+				rlimits.Push(OciRlimit{ kind: rKind; hard: hard as U64; soft: soft as U64 })
+				i += 1
+			}
+		}
+		.None => {}
+	}
+
+	let mounts: List[OciMount] = []
+	match doc.GetArr("mounts") {
+		.Some(arr) => {
+			var i: I64 = 0
+			for i < arr.Len() {
+				let item = arr[i]
+				let dst = match item.GetStr("destination") {
+					.Some(s) => s
+					.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: mount missing 'destination'"))
+				}
+				let mKind = item.GetStr("type") ?? ""
+				let mSrc = item.GetStr("source") ?? ""
+				let opts = try ParseOptionalStringList(item, "options")
+				mounts.Push(OciMount{
+					destination: dst
+					kind: mKind
+					source: mSrc
+					options: opts
+				})
+				i += 1
+			}
+		}
+		.None => {}
+	}
+
+	let namespaces: List[OciNamespace] = []
+	var cgroupsPath = ""
+	var memRes = OciMemoryResources{ limit: 0; reservation: 0; swap: 0 }
+	var cpuRes = OciCpuResources{
+		shares: 0u64
+		quota: 0
+		period: 0u64
+		cpus: ""
+	}
+	var pidsRes = OciPidsResources{ limit: 0 }
+	var maskedPaths: List[String] = []
+	var readonlyPaths: List[String] = []
+	var seccompOpt: Option[OciSeccomp] = .None
+
+	match doc.Get("linux") {
+		.Some(lVal) => {
+			cgroupsPath = lVal.GetStr("cgroupsPath") ?? ""
+			maskedPaths = try ParseOptionalStringList(lVal, "maskedPaths")
+			readonlyPaths = try ParseOptionalStringList(lVal, "readonlyPaths")
+			match lVal.GetArr("namespaces") {
+				.Some(arr) => {
+					var i: I64 = 0
+					for i < arr.Len() {
+						let item = arr[i]
+						let nsKind = match item.GetStr("type") {
+							.Some(s) => s
+							.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: namespace missing 'type'"))
+						}
+						let nsPath = item.GetStr("path") ?? ""
+						namespaces.Push(OciNamespace{ kind: nsKind; path: nsPath })
+						i += 1
+					}
+				}
+				.None => {}
+			}
+			match lVal.Get("resources") {
+				.Some(rVal) => {
+					match rVal.Get("memory") {
+						.Some(mv) => {
+							memRes = OciMemoryResources{
+								limit: mv.GetInt("limit") ?? 0
+								reservation: mv.GetInt("reservation") ?? 0
+								swap: mv.GetInt("swap") ?? 0
+							}
+						}
+						.None => {}
+					}
+					match rVal.Get("cpu") {
+						.Some(cv) => {
+							let sh = cv.GetInt("shares") ?? 0
+							let per = cv.GetInt("period") ?? 0
+							if sh < 0 || per < 0 {
+								return .Err(NewOciError(.InvalidSpec, "oci.spec: cpu shares/period must be non-negative"))
+							}
+							cpuRes = OciCpuResources{
+								shares: sh as U64
+								quota: cv.GetInt("quota") ?? 0
+								period: per as U64
+								cpus: cv.GetStr("cpus") ?? ""
+							}
+						}
+						.None => {}
+					}
+					match rVal.Get("pids") {
+						.Some(pv) => {
+							pidsRes = OciPidsResources{ limit: pv.GetInt("limit") ?? 0 }
+						}
+						.None => {}
+					}
+				}
+				.None => {}
+			}
+			match lVal.Get("seccomp") {
+				.Some(scVal) => {
+					let defAct = match scVal.GetStr("defaultAction") {
+						.Some(s) => s
+						.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: seccomp missing 'defaultAction'"))
+					}
+					let archs = try ParseOptionalStringList(scVal, "architectures")
+					let scCalls: List[OciSeccompSyscall] = []
+					match scVal.GetArr("syscalls") {
+						.Some(arr) => {
+							var i: I64 = 0
+							for i < arr.Len() {
+								let rule = arr[i]
+								let names = try ParseOptionalStringList(rule, "names")
+								let act = match rule.GetStr("action") {
+									.Some(s) => s
+									.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: seccomp syscall missing 'action'"))
+								}
+								scCalls.Push(OciSeccompSyscall{ names: names; action: act })
+								i += 1
+							}
+						}
+						.None => {}
+					}
+					seccompOpt = .Some(OciSeccomp{ defaultAction: defAct; architectures: archs; syscalls: scCalls })
+				}
+				.None => {}
+			}
+		}
+		.None => {}
+	}
+
+	let annotations = try ParseStringMap(doc, "annotations")
+	let cfg = OciConfig{
+		ociVersion: ociVersion
+		hostname: hostname
+		root: OciRoot{ path: rootPath; readonly: rootReadonly }
+		process: OciProcess{
+			terminal: terminal
+			user: OciUser{ uid: uid; gid: gid; additionalGids: addGids }
+			args: args
+			env: env
+			cwd: cwd
+			capabilities: caps
+			rlimits: rlimits
+			noNewPrivileges: noNewPriv
+		}
+		mounts: mounts
+		linux: OciLinux{
+			namespaces: namespaces
+			cgroupsPath: cgroupsPath
+			resources: OciResources{ memory: memRes; cpu: cpuRes; pids: pidsRes }
+			maskedPaths: maskedPaths
+			readonlyPaths: readonlyPaths
+			seccomp: seccompOpt
+		}
+		annotations: annotations
+	}
+	try ValidateOciConfig(cfg)
+	.Ok(cfg)
+}
+
+/// Validates structural invariants required by OCI Runtime Spec v1.0 / v1.2.
+pub fun ValidateOciConfig(cfg: OciConfig) -> Unit ! OciError {
+	if !cfg.ociVersion.StartsWith("1.") {
+		return .Err(NewOciError(.InvalidSpec, "oci.spec: unsupported ociVersion '" + cfg.ociVersion + "' (expected 1.x)"))
+	}
+	if cfg.root.path.Len() == 0 {
+		return .Err(NewOciError(.InvalidSpec, "oci.spec: root.path cannot be empty"))
+	}
+	if cfg.process.args.Len() == 0 || cfg.process.args[0].Len() == 0 {
+		return .Err(NewOciError(.InvalidSpec, "oci.spec: process.args must contain at least one non-empty entry"))
+	}
+	if cfg.process.cwd.Len() == 0 || cfg.process.cwd.ByteAt(0) != b'/' {
+		return .Err(NewOciError(.InvalidSpec, "oci.spec: process.cwd must be an absolute path starting with '/'"))
+	}
+	if cfg.process.user.uid < 0 || cfg.process.user.gid < 0 {
+		return .Err(NewOciError(.InvalidSpec, "oci.spec: process.user uid/gid must be non-negative"))
+	}
+	var i: I64 = 0
+	for i < cfg.mounts.Len() {
+		let m = cfg.mounts[i]
+		if m.destination.Len() == 0 || m.destination.ByteAt(0) != b'/' {
+			return .Err(NewOciError(.InvalidSpec, "oci.spec: mount destination must be absolute: '" + m.destination + "'"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+def ContainerState {
+	/// Serializes `ContainerState` to canonical OCI Runtime Spec JSON via `std.json`.
+	pub fun ToJson(self) -> String {
+		let obj: Map[String, json.Value] = [:]
+		obj.Set("ociVersion", .Str(self.ociVersion))
+		obj.Set("id", .Str(self.id))
+		obj.Set("status", .Str(self.status.ToString()))
+		if self.pid > 0 {
+			obj.Set("pid", .Int(self.pid))
+		}
+		obj.Set("bundle", .Str(self.bundle))
+		if self.annotations.Len() > 0 {
+			obj.Set("annotations", StringMapToJson(self.annotations))
+		}
+		json.Value.Obj(obj).Stringify()
+	}
+}
+
+/// Parses an OCI Runtime Spec `ContainerState` JSON payload via `std.json`.
+pub fun ParseContainerState(jsonStr: String) -> ContainerState ! OciError {
+	let doc = match json.Parse(jsonStr) {
+		.Ok(v) => v
+		.Err(e) => return .Err(NewOciError(.InvalidSpec, "oci.spec: invalid state JSON: " + e.ToString()))
+	}
+	let ociVersion = match doc.GetStr("ociVersion") {
+		.Some(s) => s
+		.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: state missing 'ociVersion'"))
+	}
+	let id = match doc.GetStr("id") {
+		.Some(s) => s
+		.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: state missing 'id'"))
+	}
+	let statusStr = match doc.GetStr("status") {
+		.Some(s) => s
+		.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: state missing 'status'"))
+	}
+	let status = try ParseContainerStatus(statusStr)
+	let pid = doc.GetInt("pid") ?? 0
+	let bundle = match doc.GetStr("bundle") {
+		.Some(s) => s
+		.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: state missing 'bundle'"))
+	}
+	let annotations = try ParseStringMap(doc, "annotations")
+	.Ok(ContainerState{
+		ociVersion: ociVersion
+		id: id
+		status: status
+		pid: pid
+		bundle: bundle
+		annotations: annotations
+	})
+}

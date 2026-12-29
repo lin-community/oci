@@ -1,0 +1,18 @@
+[package]
+name = "oci-runtime"
+version = "0.1.0"
+lin = ">=0.22.0"
+entry = "src"
+description = "Pure-Lin lightweight OCI / microVM container runtime and image unpacker built as a layered acyclic DAG over vmm, tar, gzip, zstd-pure, s3, fs-bare, net-bare, and bytes."
+description_zh = "纯 Lin 轻量级 OCI / microVM 容器运行时与镜像解包器，基于 vmm、tar、gzip、zstd-pure、s3、fs-bare、net-bare 与 bytes 构建严格无环分层 DAG 架构。"
+license = "Apache-2.0"
+
+[dependencies]
+vmm = { pkg = "lin-community/vmm", version = "^0.1.0" }
+tar = { pkg = "lin-community/tar", version = "^0.2.1" }
+gzip = { pkg = "lin-community/gzip", version = "^0.3.1" }
+zstd_pure = { pkg = "lin-community/zstd-pure", version = "^0.2.4" }
+s3 = { pkg = "lin-community/s3", version = "^0.3.1" }
+fs_bare = { pkg = "lin-community/fs-bare", version = "^0.1.0" }
+net_bare = { pkg = "lin-community/net-bare", version = "^0.1.0" }
+bytes = { pkg = "lin-community/bytes", version = "^0.3.6" }

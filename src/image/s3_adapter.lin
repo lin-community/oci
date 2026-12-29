@@ -1,0 +1,55 @@
+//! Networked S3-backed OCI registry blob source adapter (`S3RegistryBlobSource`) reusing `s3.S3Client`.
+//!
+//! Available on all targets with `BuildTarget.HAS_NET`; offline presigning and addressing live
+//! in `blob_store.lin` so `wasm32-wasi` compiles cleanly with zero warnings.
+
+@file:When(BuildTarget.HAS_NET)
+
+import oci_runtime.spec
+import s3
+
+/// S3-backed OCI content-addressable blob source that enforces strict SHA-256 verification
+/// on every fetched object before exposing bytes to the image unpacker.
+pub struct S3RegistryBlobSource {
+	pub config: S3BlobSourceConfig
+	pub client: s3.S3Client
+}
+
+def S3RegistryBlobSource {
+	/// Constructs a networked `S3RegistryBlobSource` from `config`.
+	pub fun New(config: S3BlobSourceConfig) -> S3RegistryBlobSource {
+		S3RegistryBlobSource{ config: config; client: s3.S3Client.New(config.s3Config) }
+	}
+
+	/// Uploads `data` to the S3 mirror under its content-addressable SHA-256 key and returns its `Descriptor`.
+	pub fun PushBlob(self, mediaType: String, data: List[U8]) -> spec.Descriptor ! spec.OciError {
+		let desc = spec.Descriptor.FromBlob(mediaType, data.AsSlice())
+		let key = try self.config.ObjectKeyForDigest(desc.digest)
+		match self.client.PutObjectBytes(self.config.bucket, key, data, mediaType) {
+			.Ok(_) => .Ok(desc)
+			.Err(e) => .Err(spec.NewOciError(.RegistryError, "oci.image: s3 PutObjectBytes failed: " + e.ToString()))
+		}
+	}
+
+	/// Checks whether `digest` exists on the S3 registry mirror using `HEAD`.
+	pub fun HeadBlobSize(self, digest: spec.Digest) -> I64 ! spec.OciError {
+		let key = try self.config.ObjectKeyForDigest(digest)
+		match self.client.HeadObject(self.config.bucket, key) {
+			.Ok(head) => .Ok(head.contentLength)
+			.Err(e) => .Err(spec.NewOciError(.RegistryError, "oci.image: s3 HeadObject failed: " + e.ToString()))
+		}
+	}
+}
+
+def S3RegistryBlobSource: BlobSource {
+	/// Downloads the blob for `digest` from S3 and verifies its SHA-256 digest before returning.
+	pub fun FetchBlob(self, digest: spec.Digest) -> List[U8] ! spec.OciError {
+		let key = try self.config.ObjectKeyForDigest(digest)
+		let obj = match self.client.GetObjectBytes(self.config.bucket, key) {
+			.Ok(res) => res
+			.Err(e) => return .Err(spec.NewOciError(.RegistryError, "oci.image: s3 GetObjectBytes failed: " + e.ToString()))
+		}
+		try digest.Verify(obj.body.AsSlice())
+		.Ok(obj.body)
+	}
+}

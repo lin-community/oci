@@ -1,0 +1,292 @@
+//! OCI Image Specification v1.0 / v1.1 (`ImageIndex`, `ImageManifest`, `Descriptor`, `Platform`)
+//! with strict `sha256:` digest verification and `std.json` serialization.
+
+import std.json
+
+/// OCI Image Index media type.
+pub const MEDIA_TYPE_IMAGE_INDEX: String = "application/vnd.oci.image.index.v1+json"
+
+/// OCI Image Manifest media type.
+pub const MEDIA_TYPE_IMAGE_MANIFEST: String = "application/vnd.oci.image.manifest.v1+json"
+
+/// OCI Image Config media type.
+pub const MEDIA_TYPE_IMAGE_CONFIG: String = "application/vnd.oci.image.config.v1+json"
+
+/// Uncompressed OCI tar layer media type.
+pub const MEDIA_TYPE_LAYER_TAR: String = "application/vnd.oci.image.layer.v1.tar"
+
+/// Gzip-compressed OCI tar layer media type.
+pub const MEDIA_TYPE_LAYER_TAR_GZIP: String = "application/vnd.oci.image.layer.v1.tar+gzip"
+
+/// Zstd-compressed OCI tar layer media type.
+pub const MEDIA_TYPE_LAYER_TAR_ZSTD: String = "application/vnd.oci.image.layer.v1.tar+zstd"
+
+/// Target OS/architecture descriptor inside an OCI `ImageIndex` manifest entry.
+pub struct Platform {
+	pub architecture: String
+	pub os: String
+	pub variant: String
+}
+
+/// OCI Content Descriptor (`mediaType`, `digest`, `size`, optional `platform` & `annotations`).
+pub struct Descriptor {
+	pub mediaType: String
+	pub digest: Digest
+	pub size: I64
+	pub annotations: Map[String, String]
+	pub platform: Option[Platform]
+}
+
+/// OCI Image Manifest (`schemaVersion = 2`, `config`, ordered `layers[]`).
+pub struct ImageManifest {
+	pub schemaVersion: I64
+	pub mediaType: String
+	pub config: Descriptor
+	pub layers: List[Descriptor]
+	pub annotations: Map[String, String]
+}
+
+/// OCI Image Index (`schemaVersion = 2`, multi-platform `manifests[]`).
+pub struct ImageIndex {
+	pub schemaVersion: I64
+	pub mediaType: String
+	pub manifests: List[Descriptor]
+	pub annotations: Map[String, String]
+}
+
+fun DescriptorToJsonValue(desc: Descriptor) -> json.Value {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("mediaType", .Str(desc.mediaType))
+	obj.Set("digest", .Str(desc.digest.Canonical()))
+	obj.Set("size", .Int(desc.size))
+	match desc.platform {
+		.Some(p) => {
+			let po: Map[String, json.Value] = [:]
+			po.Set("architecture", .Str(p.architecture))
+			po.Set("os", .Str(p.os))
+			if p.variant != "" {
+				po.Set("variant", .Str(p.variant))
+			}
+			obj.Set("platform", .Obj(po))
+		}
+		.None => {}
+	}
+	if desc.annotations.Len() > 0 {
+		obj.Set("annotations", StringMapToJson(desc.annotations))
+	}
+	.Obj(obj)
+}
+
+fun ParseDescriptorValue(val: json.Value) -> Descriptor ! OciError {
+	let mediaType = match val.GetStr("mediaType") {
+		.Some(s) => s
+		.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: descriptor missing 'mediaType'"))
+	}
+	if mediaType.Len() == 0 {
+		return .Err(NewOciError(.InvalidSpec, "oci.spec: descriptor 'mediaType' cannot be empty"))
+	}
+	let digestStr = match val.GetStr("digest") {
+		.Some(s) => s
+		.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: descriptor missing 'digest'"))
+	}
+	let digest = try ParseDigest(digestStr)
+	let size = match val.GetInt("size") {
+		.Some(n) => n
+		.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: descriptor missing integer 'size'"))
+	}
+	if size < 0 {
+		return .Err(NewOciError(.InvalidSpec, "oci.spec: descriptor 'size' must be non-negative"))
+	}
+	var platformOpt: Option[Platform] = .None
+	match val.Get("platform") {
+		.Some(pv) => {
+			let arch = match pv.GetStr("architecture") {
+				.Some(s) => s
+				.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: platform missing 'architecture'"))
+			}
+			let osName = match pv.GetStr("os") {
+				.Some(s) => s
+				.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: platform missing 'os'"))
+			}
+			let variant = pv.GetStr("variant") ?? ""
+			platformOpt = .Some(Platform{ architecture: arch; os: osName; variant: variant })
+		}
+		.None => {}
+	}
+	let annotations = try ParseStringMap(val, "annotations")
+	.Ok(Descriptor{
+		mediaType: mediaType
+		digest: digest
+		size: size
+		annotations: annotations
+		platform: platformOpt
+	})
+}
+
+def Descriptor {
+	/// Builds a `Descriptor` by computing the `sha256:` digest and byte length of `blob`.
+	pub fun FromBlob(mediaType: String, blob: Slice[U8]) -> Descriptor {
+		Descriptor{
+			mediaType: mediaType
+			digest: ComputeSha256(blob)
+			size: blob.Len()
+			annotations: [:]
+			platform: .None
+		}
+	}
+
+	/// Verifies both byte length and constant-time `sha256:` digest of `blob`.
+	pub fun VerifyBlob(self, blob: Slice[U8]) -> Unit ! OciError {
+		if blob.Len() != self.size {
+			return .Err(NewOciError(
+				.DigestMismatch,
+				"oci.spec: descriptor size mismatch (expected " + self.size.ToString() +
+					", got " + blob.Len().ToString() + ")",
+			))
+		}
+		self.digest.Verify(blob)
+	}
+
+	/// Serializes this `Descriptor` to JSON.
+	pub fun ToJson(self) -> String {
+		DescriptorToJsonValue(self).Stringify()
+	}
+}
+
+def ImageManifest {
+	/// Serializes this `ImageManifest` to OCI JSON.
+	pub fun ToJson(self) -> String {
+		let obj: Map[String, json.Value] = [:]
+		obj.Set("schemaVersion", .Int(self.schemaVersion))
+		if self.mediaType != "" {
+			obj.Set("mediaType", .Str(self.mediaType))
+		}
+		obj.Set("config", DescriptorToJsonValue(self.config))
+		let layerArr = List[json.Value].WithCapacity(self.layers.Len())
+		var i: I64 = 0
+		for i < self.layers.Len() {
+			layerArr.Push(DescriptorToJsonValue(self.layers[i]))
+			i += 1
+		}
+		obj.Set("layers", .Arr(layerArr))
+		if self.annotations.Len() > 0 {
+			obj.Set("annotations", StringMapToJson(self.annotations))
+		}
+		json.Value.Obj(obj).Stringify()
+	}
+}
+
+def ImageIndex {
+	/// Selects the first manifest descriptor matching `osName` and `arch`.
+	pub fun FindPlatform(self, osName: String, arch: String) -> Option[Descriptor] {
+		var i: I64 = 0
+		for i < self.manifests.Len() {
+			let d = self.manifests[i]
+			match d.platform {
+				.Some(p) => {
+					if p.os == osName && p.architecture == arch {
+						return .Some(d)
+					}
+				}
+				.None => {}
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Serializes this `ImageIndex` to OCI JSON.
+	pub fun ToJson(self) -> String {
+		let obj: Map[String, json.Value] = [:]
+		obj.Set("schemaVersion", .Int(self.schemaVersion))
+		if self.mediaType != "" {
+			obj.Set("mediaType", .Str(self.mediaType))
+		}
+		let mArr = List[json.Value].WithCapacity(self.manifests.Len())
+		var i: I64 = 0
+		for i < self.manifests.Len() {
+			mArr.Push(DescriptorToJsonValue(self.manifests[i]))
+			i += 1
+		}
+		obj.Set("manifests", .Arr(mArr))
+		if self.annotations.Len() > 0 {
+			obj.Set("annotations", StringMapToJson(self.annotations))
+		}
+		json.Value.Obj(obj).Stringify()
+	}
+}
+
+/// Parses an OCI `Descriptor` JSON document.
+pub fun ParseDescriptor(jsonStr: String) -> Descriptor ! OciError {
+	let doc = match json.Parse(jsonStr) {
+		.Ok(v) => v
+		.Err(e) => return .Err(NewOciError(.InvalidSpec, "oci.spec: invalid descriptor JSON: " + e.ToString()))
+	}
+	ParseDescriptorValue(doc)
+}
+
+/// Parses and validates an OCI `ImageManifest` (`schemaVersion == 2`).
+pub fun ParseImageManifest(jsonStr: String) -> ImageManifest ! OciError {
+	let doc = match json.Parse(jsonStr) {
+		.Ok(v) => v
+		.Err(e) => return .Err(NewOciError(.InvalidSpec, "oci.spec: invalid manifest JSON: " + e.ToString()))
+	}
+	let schemaVer = doc.GetInt("schemaVersion") ?? 0
+	if schemaVer != 2 {
+		return .Err(NewOciError(.InvalidSpec, "oci.spec: manifest schemaVersion must be 2"))
+	}
+	let mediaType = doc.GetStr("mediaType") ?? MEDIA_TYPE_IMAGE_MANIFEST
+	let cfgVal = match doc.Get("config") {
+		.Some(v) => v
+		.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: manifest missing 'config' descriptor"))
+	}
+	let cfgDesc = try ParseDescriptorValue(cfgVal)
+	let layerVals = match doc.GetArr("layers") {
+		.Some(arr) => arr
+		.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: manifest missing 'layers' array"))
+	}
+	let layers = List[Descriptor].WithCapacity(layerVals.Len())
+	var i: I64 = 0
+	for i < layerVals.Len() {
+		layers.Push(try ParseDescriptorValue(layerVals[i]))
+		i += 1
+	}
+	let annotations = try ParseStringMap(doc, "annotations")
+	.Ok(ImageManifest{
+		schemaVersion: schemaVer
+		mediaType: mediaType
+		config: cfgDesc
+		layers: layers
+		annotations: annotations
+	})
+}
+
+/// Parses and validates an OCI `ImageIndex` (`schemaVersion == 2`).
+pub fun ParseImageIndex(jsonStr: String) -> ImageIndex ! OciError {
+	let doc = match json.Parse(jsonStr) {
+		.Ok(v) => v
+		.Err(e) => return .Err(NewOciError(.InvalidSpec, "oci.spec: invalid index JSON: " + e.ToString()))
+	}
+	let schemaVer = doc.GetInt("schemaVersion") ?? 0
+	if schemaVer != 2 {
+		return .Err(NewOciError(.InvalidSpec, "oci.spec: image index schemaVersion must be 2"))
+	}
+	let mediaType = doc.GetStr("mediaType") ?? MEDIA_TYPE_IMAGE_INDEX
+	let mVals = match doc.GetArr("manifests") {
+		.Some(arr) => arr
+		.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: image index missing 'manifests' array"))
+	}
+	let manifests = List[Descriptor].WithCapacity(mVals.Len())
+	var i: I64 = 0
+	for i < mVals.Len() {
+		manifests.Push(try ParseDescriptorValue(mVals[i]))
+		i += 1
+	}
+	let annotations = try ParseStringMap(doc, "annotations")
+	.Ok(ImageIndex{
+		schemaVersion: schemaVer
+		mediaType: mediaType
+		manifests: manifests
+		annotations: annotations
+	})
+}
