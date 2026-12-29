@@ -265,18 +265,11 @@ fun ParseStringMap(obj: json.Value, key: String) -> Map[String, String] ! OciErr
 		.Some(v) => match v {
 			.Null => .Ok(out)
 			.Obj(entries) => {
-				let keys = entries.Keys()
-				var i: I64 = 0
-				for i < keys.Len() {
-					let k = keys[i]
-					match entries.Get(k) {
-						.Some(ev) => match ev.AsStr() {
-							.Some(s) => out.Set(k, s)
-							.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: '" + key + "' values must be strings"))
-						}
-						.None => {}
+				for k, ev in entries {
+					match ev.AsStr() {
+						.Some(s) => out.Set(k, s)
+						.None => return .Err(NewOciError(.InvalidSpec, "oci.spec: '" + key + "' values must be strings"))
 					}
-					i += 1
 				}
 				.Ok(out)
 			}
@@ -306,13 +299,9 @@ fun I64ListToJson(items: List[I64]) -> json.Value {
 }
 
 fun StringMapToJson(entries: Map[String, String]) -> json.Value {
-	let obj: Map[String, json.Value] = [:]
-	let keys = entries.Keys()
-	var i: I64 = 0
-	for i < keys.Len() {
-		let k = keys[i]
-		obj.Set(k, .Str(entries.GetOr(k, "")))
-		i += 1
+	let obj: Map[String, json.Value] = Map[String, json.Value].WithCapacity(entries.Len())
+	for k, v in entries {
+		obj.Set(k, .Str(v))
 	}
 	.Obj(obj)
 }
@@ -526,10 +515,1401 @@ def OciConfig {
 	}
 }
 
-/// Parses an OCI Runtime Spec `config.json` document using `std.json`.
+// --- Zero-DOM Streaming RFC 8259 OCI Config Parser (falls back to std.json on escapes/errors) ---
+
+struct OciJsonCursor {
+	src: String
+	bs: Slice[U8]
+	pos: I64
+	n: I64
+}
+
+@Inline
+@NoGC
+fun IsOciJsonWs(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+@Inline
+@NoGC
+fun SkipOciWs(bs: Slice[U8], pos: I64, n: I64) -> I64 {
+	var i = pos
+	for i < n && IsOciJsonWs(bs[i]) {
+		i += 1
+	}
+	i
+}
+
+@Inline
+@NoGC
+fun SpanEqBytes(bs: Slice[U8], start: I64, end: I64, lit: Slice[U8]) -> Bool {
+	let m = end - start
+	if m != lit.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < m {
+		if bs[start + i] != lit[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+struct JsonSpan {
+	ok: Bool
+	start: I64
+	end: I64
+}
+
+@NoGC
+fun ScanSimpleJsonStr(bs: Slice[U8], pos: I64, n: I64) -> JsonSpan {
+	if pos >= n || bs[pos] != b'"' {
+		return JsonSpan{ ok: false; start: -1; end: -1 }
+	}
+	var i = pos + 1
+	for i < n {
+		let b = bs[i]
+		if b == b'"' {
+			return JsonSpan{ ok: true; start: pos + 1; end: i }
+		}
+		if b < 0x20u8 || b == b'\\' {
+			return JsonSpan{ ok: false; start: -1; end: -1 }
+		}
+		i += 1
+	}
+	JsonSpan{ ok: false; start: -1; end: -1 }
+}
+
+struct JsonIntScan {
+	ok: Bool
+	val: I64
+	nextPos: I64
+}
+
+@NoGC
+fun ScanJsonI64(bs: Slice[U8], pos: I64, n: I64) -> JsonIntScan {
+	var i = pos
+	if i >= n {
+		return JsonIntScan{ ok: false; val: 0; nextPos: -1 }
+	}
+	var neg = false
+	if bs[i] == b'-' {
+		neg = true
+		i += 1
+		if i >= n {
+			return JsonIntScan{ ok: false; val: 0; nextPos: -1 }
+		}
+	}
+	var acc: I64 = 0
+	if bs[i] == b'0' {
+		i += 1
+		if i < n && bs[i] >= b'0' && bs[i] <= b'9' {
+			return JsonIntScan{ ok: false; val: 0; nextPos: -1 }
+		}
+	} else if bs[i] >= b'1' && bs[i] <= b'9' {
+		for i < n && bs[i] >= b'0' && bs[i] <= b'9' {
+			let d = (bs[i] - b'0') as I64
+			if neg {
+				if acc < (-9223372036854775807 - 1 + d) / 10 {
+					return JsonIntScan{ ok: false; val: 0; nextPos: -1 }
+				}
+				acc = acc * 10 - d
+			} else {
+				if acc > (9223372036854775807 - d) / 10 {
+					return JsonIntScan{ ok: false; val: 0; nextPos: -1 }
+				}
+				acc = acc * 10 + d
+			}
+			i += 1
+		}
+	} else {
+		return JsonIntScan{ ok: false; val: 0; nextPos: -1 }
+	}
+	if i < n && (bs[i] == b'.' || bs[i] == b'e' || bs[i] == b'E') {
+		return JsonIntScan{ ok: false; val: 0; nextPos: -1 }
+	}
+	JsonIntScan{ ok: true; val: acc; nextPos: i }
+}
+
+@NoGC
+fun SkipSimpleJsonVal(bs: Slice[U8], pos: I64, n: I64, depth: I64) -> I64 {
+	if depth > 64 {
+		return -1
+	}
+	var i = SkipOciWs(bs, pos, n)
+	if i >= n {
+		return -1
+	}
+	let b = bs[i]
+	if b == b'"' {
+		let sr = ScanSimpleJsonStr(bs, i, n)
+		if !sr.ok {
+			return -1
+		}
+		return sr.end + 1
+	}
+	if b == b'{' {
+		i = SkipOciWs(bs, i + 1, n)
+		if i < n && bs[i] == b'}' {
+			return i + 1
+		}
+		for {
+			let ks = ScanSimpleJsonStr(bs, i, n)
+			if !ks.ok {
+				return -1
+			}
+			i = SkipOciWs(bs, ks.end + 1, n)
+			if i >= n || bs[i] != b':' {
+				return -1
+			}
+			i = SkipSimpleJsonVal(bs, i + 1, n, depth + 1)
+			if i < 0 {
+				return -1
+			}
+			i = SkipOciWs(bs, i, n)
+			if i >= n {
+				return -1
+			}
+			if bs[i] == b',' {
+				i = SkipOciWs(bs, i + 1, n)
+				continue
+			}
+			if bs[i] == b'}' {
+				return i + 1
+			}
+			return -1
+		}
+	}
+	if b == b'[' {
+		i = SkipOciWs(bs, i + 1, n)
+		if i < n && bs[i] == b']' {
+			return i + 1
+		}
+		for {
+			i = SkipSimpleJsonVal(bs, i, n, depth + 1)
+			if i < 0 {
+				return -1
+			}
+			i = SkipOciWs(bs, i, n)
+			if i >= n {
+				return -1
+			}
+			if bs[i] == b',' {
+				i = SkipOciWs(bs, i + 1, n)
+				continue
+			}
+			if bs[i] == b']' {
+				return i + 1
+			}
+			return -1
+		}
+	}
+	if b == b't' {
+		if i + 4 <= n && bs[i + 1] == b'r' && bs[i + 2] == b'u' && bs[i + 3] == b'e' {
+			return i + 4
+		}
+		return -1
+	}
+	if b == b'f' {
+		if i + 5 <= n && bs[i + 1] == b'a' && bs[i + 2] == b'l' && bs[i + 3] == b's' && bs[i + 4] == b'e' {
+			return i + 5
+		}
+		return -1
+	}
+	if b == b'n' {
+		if i + 4 <= n && bs[i + 1] == b'u' && bs[i + 2] == b'l' && bs[i + 3] == b'l' {
+			return i + 4
+		}
+		return -1
+	}
+	if b == b'-' || (b >= b'0' && b <= b'9') {
+		let ir = ScanJsonI64(bs, i, n)
+		if !ir.ok {
+			return -1
+		}
+		return ir.nextPos
+	}
+	-1
+}
+
+def OciJsonCursor {
+	fun SkipWs(var self) {
+		self.pos = SkipOciWs(self.bs, self.pos, self.n)
+	}
+
+	fun ExpectByte(var self, ch: U8) -> Bool {
+		self.SkipWs()
+		if self.pos < self.n && self.bs[self.pos] == ch {
+			self.pos += 1
+			return true
+		}
+		false
+	}
+
+	fun ReadStrSpan(var self) -> JsonSpan {
+		self.SkipWs()
+		let sr = ScanSimpleJsonStr(self.bs, self.pos, self.n)
+		if sr.ok {
+			self.pos = sr.end + 1
+		}
+		sr
+	}
+
+	fun ReadStr(var self) -> ?String {
+		let sr = self.ReadStrSpan()
+		if !sr.ok {
+			return .None
+		}
+		.Some(self.src[sr.start..sr.end])
+	}
+
+	fun ReadBool(var self) -> ?Bool {
+		self.SkipWs()
+		if self.pos + 4 <= self.n && self.bs[self.pos] == b't' &&
+				self.bs[self.pos + 1] == b'r' && self.bs[self.pos + 2] == b'u' &&
+				self.bs[self.pos + 3] == b'e' {
+			self.pos += 4
+			return .Some(true)
+		}
+		if self.pos + 5 <= self.n && self.bs[self.pos] == b'f' &&
+				self.bs[self.pos + 1] == b'a' && self.bs[self.pos + 2] == b'l' &&
+				self.bs[self.pos + 3] == b's' && self.bs[self.pos + 4] == b'e' {
+			self.pos += 5
+			return .Some(false)
+		}
+		.None
+	}
+
+	fun ReadI64(var self) -> ?I64 {
+		self.SkipWs()
+		let ir = ScanJsonI64(self.bs, self.pos, self.n)
+		if !ir.ok {
+			return .None
+		}
+		self.pos = ir.nextPos
+		.Some(ir.val)
+	}
+
+	fun ReadNull(var self) -> Bool {
+		self.SkipWs()
+		if self.pos + 4 <= self.n && self.bs[self.pos] == b'n' &&
+				self.bs[self.pos + 1] == b'u' && self.bs[self.pos + 2] == b'l' &&
+				self.bs[self.pos + 3] == b'l' {
+			self.pos += 4
+			return true
+		}
+		false
+	}
+
+	fun SkipValue(var self) -> Bool {
+		let nextPos = SkipSimpleJsonVal(self.bs, self.pos, self.n, 1)
+		if nextPos < 0 {
+			return false
+		}
+		self.pos = nextPos
+		true
+	}
+
+	fun ReadStringList(var self) -> ?List[String] {
+		if self.ReadNull() {
+			return .Some([])
+		}
+		if !self.ExpectByte(b'[') {
+			return .None
+		}
+		let out: List[String] = []
+		self.SkipWs()
+		if self.pos < self.n && self.bs[self.pos] == b']' {
+			self.pos += 1
+			return .Some(out)
+		}
+		for {
+			let s = match self.ReadStr() {
+				.Some(v) => v
+				.None => return .None
+			}
+			out.Push(s)
+			self.SkipWs()
+			if self.pos >= self.n {
+				return .None
+			}
+			if self.bs[self.pos] == b',' {
+				self.pos += 1
+				continue
+			}
+			if self.bs[self.pos] == b']' {
+				self.pos += 1
+				return .Some(out)
+			}
+			return .None
+		}
+	}
+
+	fun ReadI64List(var self) -> ?List[I64] {
+		if self.ReadNull() {
+			return .Some([])
+		}
+		if !self.ExpectByte(b'[') {
+			return .None
+		}
+		let out: List[I64] = []
+		self.SkipWs()
+		if self.pos < self.n && self.bs[self.pos] == b']' {
+			self.pos += 1
+			return .Some(out)
+		}
+		for {
+			let v = match self.ReadI64() {
+				.Some(n) => n
+				.None => return .None
+			}
+			out.Push(v)
+			self.SkipWs()
+			if self.pos >= self.n {
+				return .None
+			}
+			if self.bs[self.pos] == b',' {
+				self.pos += 1
+				continue
+			}
+			if self.bs[self.pos] == b']' {
+				self.pos += 1
+				return .Some(out)
+			}
+			return .None
+		}
+	}
+
+	fun ReadStringMap(var self) -> ?Map[String, String] {
+		if self.ReadNull() {
+			return .Some([:])
+		}
+		if !self.ExpectByte(b'{') {
+			return .None
+		}
+		let out: Map[String, String] = [:]
+		self.SkipWs()
+		if self.pos < self.n && self.bs[self.pos] == b'}' {
+			self.pos += 1
+			return .Some(out)
+		}
+		for {
+			let k = match self.ReadStr() {
+				.Some(v) => v
+				.None => return .None
+			}
+			if !self.ExpectByte(b':') {
+				return .None
+			}
+			let val = match self.ReadStr() {
+				.Some(v) => v
+				.None => return .None
+			}
+			out.Set(k, val)
+			self.SkipWs()
+			if self.pos >= self.n {
+				return .None
+			}
+			if self.bs[self.pos] == b',' {
+				self.pos += 1
+				continue
+			}
+			if self.bs[self.pos] == b'}' {
+				self.pos += 1
+				return .Some(out)
+			}
+			return .None
+		}
+	}
+}
+
+fun TryParseOciConfigStreaming(jsonStr: String) -> ?OciConfig {
+	let bs = jsonStr.Bytes()
+	var c = OciJsonCursor{
+		src: jsonStr
+		bs: bs
+		pos: 0
+		n: bs.Len()
+	}
+	if !c.ExpectByte(b'{') {
+		return .None
+	}
+	var hasVersion = false
+	var ociVersion = ""
+	var hostname = ""
+	var hasRoot = false
+	var hasRootPath = false
+	var rootPath = ""
+	var rootReadonly = false
+	var hasProc = false
+	var terminal = false
+	var cwd = "/"
+	var args: List[String] = []
+	var env: List[String] = []
+	var noNewPriv = false
+	var uid: I64 = 0
+	var gid: I64 = 0
+	var addGids: List[I64] = []
+	var caps = OciCapabilities.Empty()
+	let rlimits: List[OciRlimit] = []
+	let mounts: List[OciMount] = []
+	let namespaces: List[OciNamespace] = []
+	var cgroupsPath = ""
+	var memRes = OciMemoryResources{ limit: 0; reservation: 0; swap: 0 }
+	var cpuRes = OciCpuResources{
+		shares: 0u64
+		quota: 0
+		period: 0u64
+		cpus: ""
+	}
+	var pidsRes = OciPidsResources{ limit: 0 }
+	var maskedPaths: List[String] = []
+	var readonlyPaths: List[String] = []
+	var seccompOpt: Option[OciSeccomp] = .None
+	var annotations: Map[String, String] = [:]
+
+	c.SkipWs()
+	if c.pos < c.n && c.bs[c.pos] == b'}' {
+		return .None
+	}
+	for {
+		let ks = c.ReadStrSpan()
+		if !ks.ok || !c.ExpectByte(b':') {
+			return .None
+		}
+		if SpanEqBytes(bs, ks.start, ks.end, b"ociVersion") {
+			match c.ReadStr() {
+				.Some(s) => {
+					ociVersion = s
+					hasVersion = true
+				}
+				.None => return .None
+			}
+		} else if SpanEqBytes(bs, ks.start, ks.end, b"hostname") {
+			match c.ReadStr() {
+				.Some(s) => {
+					hostname = s
+				}
+				.None => return .None
+			}
+		} else if SpanEqBytes(bs, ks.start, ks.end, b"root") {
+			if !c.ExpectByte(b'{') {
+				return .None
+			}
+			hasRoot = true
+			c.SkipWs()
+			if c.pos < c.n && c.bs[c.pos] == b'}' {
+				c.pos += 1
+			} else {
+				for {
+					let rk = c.ReadStrSpan()
+					if !rk.ok || !c.ExpectByte(b':') {
+						return .None
+					}
+					if SpanEqBytes(bs, rk.start, rk.end, b"path") {
+						match c.ReadStr() {
+							.Some(s) => {
+								rootPath = s
+								hasRootPath = true
+							}
+							.None => return .None
+						}
+					} else if SpanEqBytes(bs, rk.start, rk.end, b"readonly") {
+						match c.ReadBool() {
+							.Some(b) => {
+								rootReadonly = b
+							}
+							.None => return .None
+						}
+					} else if !c.SkipValue() {
+						return .None
+					}
+					c.SkipWs()
+					if c.pos >= c.n {
+						return .None
+					}
+					if c.bs[c.pos] == b',' {
+						c.pos += 1
+						continue
+					}
+					if c.bs[c.pos] == b'}' {
+						c.pos += 1
+						break
+					}
+					return .None
+				}
+			}
+		} else if SpanEqBytes(bs, ks.start, ks.end, b"process") {
+			if !c.ExpectByte(b'{') {
+				return .None
+			}
+			hasProc = true
+			c.SkipWs()
+			if c.pos < c.n && c.bs[c.pos] == b'}' {
+				c.pos += 1
+			} else {
+				for {
+					let pk = c.ReadStrSpan()
+					if !pk.ok || !c.ExpectByte(b':') {
+						return .None
+					}
+					if SpanEqBytes(bs, pk.start, pk.end, b"terminal") {
+						match c.ReadBool() {
+							.Some(b) => {
+								terminal = b
+							}
+							.None => return .None
+						}
+					} else if SpanEqBytes(bs, pk.start, pk.end, b"cwd") {
+						match c.ReadStr() {
+							.Some(s) => {
+								cwd = s
+							}
+							.None => return .None
+						}
+					} else if SpanEqBytes(bs, pk.start, pk.end, b"args") {
+						match c.ReadStringList() {
+							.Some(xs) => {
+								args = xs
+							}
+							.None => return .None
+						}
+					} else if SpanEqBytes(bs, pk.start, pk.end, b"env") {
+						match c.ReadStringList() {
+							.Some(xs) => {
+								env = xs
+							}
+							.None => return .None
+						}
+					} else if SpanEqBytes(bs, pk.start, pk.end, b"noNewPrivileges") {
+						match c.ReadBool() {
+							.Some(b) => {
+								noNewPriv = b
+							}
+							.None => return .None
+						}
+					} else if SpanEqBytes(bs, pk.start, pk.end, b"user") {
+						if !c.ExpectByte(b'{') {
+							return .None
+						}
+						c.SkipWs()
+						if c.pos < c.n && c.bs[c.pos] == b'}' {
+							c.pos += 1
+						} else {
+							for {
+								let uk = c.ReadStrSpan()
+								if !uk.ok || !c.ExpectByte(b':') {
+									return .None
+								}
+								if SpanEqBytes(bs, uk.start, uk.end, b"uid") {
+									match c.ReadI64() {
+										.Some(v) => {
+											uid = v
+										}
+										.None => return .None
+									}
+								} else if SpanEqBytes(bs, uk.start, uk.end, b"gid") {
+									match c.ReadI64() {
+										.Some(v) => {
+											gid = v
+										}
+										.None => return .None
+									}
+								} else if SpanEqBytes(bs, uk.start, uk.end, b"additionalGids") {
+									match c.ReadI64List() {
+										.Some(xs) => {
+											addGids = xs
+										}
+										.None => return .None
+									}
+								} else if !c.SkipValue() {
+									return .None
+								}
+								c.SkipWs()
+								if c.pos >= c.n {
+									return .None
+								}
+								if c.bs[c.pos] == b',' {
+									c.pos += 1
+									continue
+								}
+								if c.bs[c.pos] == b'}' {
+									c.pos += 1
+									break
+								}
+								return .None
+							}
+						}
+					} else if SpanEqBytes(bs, pk.start, pk.end, b"capabilities") {
+						if !c.ExpectByte(b'{') {
+							return .None
+						}
+						c.SkipWs()
+						if c.pos < c.n && c.bs[c.pos] == b'}' {
+							c.pos += 1
+						} else {
+							for {
+								let ck = c.ReadStrSpan()
+								if !ck.ok || !c.ExpectByte(b':') {
+									return .None
+								}
+								if SpanEqBytes(bs, ck.start, ck.end, b"bounding") {
+									match c.ReadStringList() {
+										.Some(xs) => {
+											caps.bounding = xs
+										}
+										.None => return .None
+									}
+								} else if SpanEqBytes(bs, ck.start, ck.end, b"effective") {
+									match c.ReadStringList() {
+										.Some(xs) => {
+											caps.effective = xs
+										}
+										.None => return .None
+									}
+								} else if SpanEqBytes(bs, ck.start, ck.end, b"inheritable") {
+									match c.ReadStringList() {
+										.Some(xs) => {
+											caps.inheritable = xs
+										}
+										.None => return .None
+									}
+								} else if SpanEqBytes(bs, ck.start, ck.end, b"permitted") {
+									match c.ReadStringList() {
+										.Some(xs) => {
+											caps.permitted = xs
+										}
+										.None => return .None
+									}
+								} else if SpanEqBytes(bs, ck.start, ck.end, b"ambient") {
+									match c.ReadStringList() {
+										.Some(xs) => {
+											caps.ambient = xs
+										}
+										.None => return .None
+									}
+								} else if !c.SkipValue() {
+									return .None
+								}
+								c.SkipWs()
+								if c.pos >= c.n {
+									return .None
+								}
+								if c.bs[c.pos] == b',' {
+									c.pos += 1
+									continue
+								}
+								if c.bs[c.pos] == b'}' {
+									c.pos += 1
+									break
+								}
+								return .None
+							}
+						}
+					} else if SpanEqBytes(bs, pk.start, pk.end, b"rlimits") {
+						if !c.ExpectByte(b'[') {
+							return .None
+						}
+						c.SkipWs()
+						if c.pos < c.n && c.bs[c.pos] == b']' {
+							c.pos += 1
+						} else {
+							for {
+								if !c.ExpectByte(b'{') {
+									return .None
+								}
+								var hasType = false
+								var rKind = ""
+								var hard: I64 = -1
+								var soft: I64 = -1
+								c.SkipWs()
+								if c.pos < c.n && c.bs[c.pos] == b'}' {
+									return .None
+								}
+								for {
+									let rlk = c.ReadStrSpan()
+									if !rlk.ok || !c.ExpectByte(b':') {
+										return .None
+									}
+									if SpanEqBytes(bs, rlk.start, rlk.end, b"type") {
+										match c.ReadStr() {
+											.Some(s) => {
+												rKind = s
+												hasType = true
+											}
+											.None => return .None
+										}
+									} else if SpanEqBytes(bs, rlk.start, rlk.end, b"hard") {
+										match c.ReadI64() {
+											.Some(v) => {
+												hard = v
+											}
+											.None => return .None
+										}
+									} else if SpanEqBytes(bs, rlk.start, rlk.end, b"soft") {
+										match c.ReadI64() {
+											.Some(v) => {
+												soft = v
+											}
+											.None => return .None
+										}
+									} else if !c.SkipValue() {
+										return .None
+									}
+									c.SkipWs()
+									if c.pos >= c.n {
+										return .None
+									}
+									if c.bs[c.pos] == b',' {
+										c.pos += 1
+										continue
+									}
+									if c.bs[c.pos] == b'}' {
+										c.pos += 1
+										break
+									}
+									return .None
+								}
+								if !hasType || hard < 0 || soft < 0 {
+									return .None
+								}
+								rlimits.Push(OciRlimit{ kind: rKind; hard: hard as U64; soft: soft as U64 })
+								c.SkipWs()
+								if c.pos >= c.n {
+									return .None
+								}
+								if c.bs[c.pos] == b',' {
+									c.pos += 1
+									continue
+								}
+								if c.bs[c.pos] == b']' {
+									c.pos += 1
+									break
+								}
+								return .None
+							}
+						}
+					} else if !c.SkipValue() {
+						return .None
+					}
+					c.SkipWs()
+					if c.pos >= c.n {
+						return .None
+					}
+					if c.bs[c.pos] == b',' {
+						c.pos += 1
+						continue
+					}
+					if c.bs[c.pos] == b'}' {
+						c.pos += 1
+						break
+					}
+					return .None
+				}
+			}
+		} else if SpanEqBytes(bs, ks.start, ks.end, b"mounts") {
+			if !c.ExpectByte(b'[') {
+				return .None
+			}
+			c.SkipWs()
+			if c.pos < c.n && c.bs[c.pos] == b']' {
+				c.pos += 1
+			} else {
+				for {
+					if !c.ExpectByte(b'{') {
+						return .None
+					}
+					var hasDst = false
+					var dst = ""
+					var mKind = ""
+					var mSrc = ""
+					var opts: List[String] = []
+					c.SkipWs()
+					if c.pos < c.n && c.bs[c.pos] == b'}' {
+						return .None
+					}
+					for {
+						let mk = c.ReadStrSpan()
+						if !mk.ok || !c.ExpectByte(b':') {
+							return .None
+						}
+						if SpanEqBytes(bs, mk.start, mk.end, b"destination") {
+							match c.ReadStr() {
+								.Some(s) => {
+									dst = s
+									hasDst = true
+								}
+								.None => return .None
+							}
+						} else if SpanEqBytes(bs, mk.start, mk.end, b"type") {
+							match c.ReadStr() {
+								.Some(s) => {
+									mKind = s
+								}
+								.None => return .None
+							}
+						} else if SpanEqBytes(bs, mk.start, mk.end, b"source") {
+							match c.ReadStr() {
+								.Some(s) => {
+									mSrc = s
+								}
+								.None => return .None
+							}
+						} else if SpanEqBytes(bs, mk.start, mk.end, b"options") {
+							match c.ReadStringList() {
+								.Some(xs) => {
+									opts = xs
+								}
+								.None => return .None
+							}
+						} else if !c.SkipValue() {
+							return .None
+						}
+						c.SkipWs()
+						if c.pos >= c.n {
+							return .None
+						}
+						if c.bs[c.pos] == b',' {
+							c.pos += 1
+							continue
+						}
+						if c.bs[c.pos] == b'}' {
+							c.pos += 1
+							break
+						}
+						return .None
+					}
+					if !hasDst {
+						return .None
+					}
+					mounts.Push(OciMount{
+						destination: dst
+						kind: mKind
+						source: mSrc
+						options: opts
+					})
+					c.SkipWs()
+					if c.pos >= c.n {
+						return .None
+					}
+					if c.bs[c.pos] == b',' {
+						c.pos += 1
+						continue
+					}
+					if c.bs[c.pos] == b']' {
+						c.pos += 1
+						break
+					}
+					return .None
+				}
+			}
+		} else if SpanEqBytes(bs, ks.start, ks.end, b"linux") {
+			if !c.ExpectByte(b'{') {
+				return .None
+			}
+			c.SkipWs()
+			if c.pos < c.n && c.bs[c.pos] == b'}' {
+				c.pos += 1
+			} else {
+				for {
+					let lk = c.ReadStrSpan()
+					if !lk.ok || !c.ExpectByte(b':') {
+						return .None
+					}
+					if SpanEqBytes(bs, lk.start, lk.end, b"cgroupsPath") {
+						match c.ReadStr() {
+							.Some(s) => {
+								cgroupsPath = s
+							}
+							.None => return .None
+						}
+					} else if SpanEqBytes(bs, lk.start, lk.end, b"maskedPaths") {
+						match c.ReadStringList() {
+							.Some(xs) => {
+								maskedPaths = xs
+							}
+							.None => return .None
+						}
+					} else if SpanEqBytes(bs, lk.start, lk.end, b"readonlyPaths") {
+						match c.ReadStringList() {
+							.Some(xs) => {
+								readonlyPaths = xs
+							}
+							.None => return .None
+						}
+					} else if SpanEqBytes(bs, lk.start, lk.end, b"namespaces") {
+						if !c.ExpectByte(b'[') {
+							return .None
+						}
+						c.SkipWs()
+						if c.pos < c.n && c.bs[c.pos] == b']' {
+							c.pos += 1
+						} else {
+							for {
+								if !c.ExpectByte(b'{') {
+									return .None
+								}
+								var hasNsType = false
+								var nsKind = ""
+								var nsPath = ""
+								c.SkipWs()
+								if c.pos < c.n && c.bs[c.pos] == b'}' {
+									return .None
+								}
+								for {
+									let nk = c.ReadStrSpan()
+									if !nk.ok || !c.ExpectByte(b':') {
+										return .None
+									}
+									if SpanEqBytes(bs, nk.start, nk.end, b"type") {
+										match c.ReadStr() {
+											.Some(s) => {
+												nsKind = s
+												hasNsType = true
+											}
+											.None => return .None
+										}
+									} else if SpanEqBytes(bs, nk.start, nk.end, b"path") {
+										match c.ReadStr() {
+											.Some(s) => {
+												nsPath = s
+											}
+											.None => return .None
+										}
+									} else if !c.SkipValue() {
+										return .None
+									}
+									c.SkipWs()
+									if c.pos >= c.n {
+										return .None
+									}
+									if c.bs[c.pos] == b',' {
+										c.pos += 1
+										continue
+									}
+									if c.bs[c.pos] == b'}' {
+										c.pos += 1
+										break
+									}
+									return .None
+								}
+								if !hasNsType {
+									return .None
+								}
+								namespaces.Push(OciNamespace{ kind: nsKind; path: nsPath })
+								c.SkipWs()
+								if c.pos >= c.n {
+									return .None
+								}
+								if c.bs[c.pos] == b',' {
+									c.pos += 1
+									continue
+								}
+								if c.bs[c.pos] == b']' {
+									c.pos += 1
+									break
+								}
+								return .None
+							}
+						}
+					} else if SpanEqBytes(bs, lk.start, lk.end, b"resources") {
+						if !c.ExpectByte(b'{') {
+							return .None
+						}
+						c.SkipWs()
+						if c.pos < c.n && c.bs[c.pos] == b'}' {
+							c.pos += 1
+						} else {
+							for {
+								let resk = c.ReadStrSpan()
+								if !resk.ok || !c.ExpectByte(b':') {
+									return .None
+								}
+								if SpanEqBytes(bs, resk.start, resk.end, b"memory") {
+									if !c.ExpectByte(b'{') {
+										return .None
+									}
+									c.SkipWs()
+									if c.pos < c.n && c.bs[c.pos] == b'}' {
+										c.pos += 1
+									} else {
+										for {
+											let mk = c.ReadStrSpan()
+											if !mk.ok || !c.ExpectByte(b':') {
+												return .None
+											}
+											if SpanEqBytes(bs, mk.start, mk.end, b"limit") {
+												match c.ReadI64() {
+													.Some(v) => {
+														memRes.limit = v
+													}
+													.None => return .None
+												}
+											} else if SpanEqBytes(bs, mk.start, mk.end, b"reservation") {
+												match c.ReadI64() {
+													.Some(v) => {
+														memRes.reservation = v
+													}
+													.None => return .None
+												}
+											} else if SpanEqBytes(bs, mk.start, mk.end, b"swap") {
+												match c.ReadI64() {
+													.Some(v) => {
+														memRes.swap = v
+													}
+													.None => return .None
+												}
+											} else if !c.SkipValue() {
+												return .None
+											}
+											c.SkipWs()
+											if c.pos >= c.n {
+												return .None
+											}
+											if c.bs[c.pos] == b',' {
+												c.pos += 1
+												continue
+											}
+											if c.bs[c.pos] == b'}' {
+												c.pos += 1
+												break
+											}
+											return .None
+										}
+									}
+								} else if SpanEqBytes(bs, resk.start, resk.end, b"cpu") {
+									if !c.ExpectByte(b'{') {
+										return .None
+									}
+									c.SkipWs()
+									if c.pos < c.n && c.bs[c.pos] == b'}' {
+										c.pos += 1
+									} else {
+										for {
+											let ck = c.ReadStrSpan()
+											if !ck.ok || !c.ExpectByte(b':') {
+												return .None
+											}
+											if SpanEqBytes(bs, ck.start, ck.end, b"shares") {
+												match c.ReadI64() {
+													.Some(v) => {
+														if v < 0 {
+															return .None
+														}
+														cpuRes.shares = v as U64
+													}
+													.None => return .None
+												}
+											} else if SpanEqBytes(bs, ck.start, ck.end, b"quota") {
+												match c.ReadI64() {
+													.Some(v) => {
+														cpuRes.quota = v
+													}
+													.None => return .None
+												}
+											} else if SpanEqBytes(bs, ck.start, ck.end, b"period") {
+												match c.ReadI64() {
+													.Some(v) => {
+														if v < 0 {
+															return .None
+														}
+														cpuRes.period = v as U64
+													}
+													.None => return .None
+												}
+											} else if SpanEqBytes(bs, ck.start, ck.end, b"cpus") {
+												match c.ReadStr() {
+													.Some(s) => {
+														cpuRes.cpus = s
+													}
+													.None => return .None
+												}
+											} else if !c.SkipValue() {
+												return .None
+											}
+											c.SkipWs()
+											if c.pos >= c.n {
+												return .None
+											}
+											if c.bs[c.pos] == b',' {
+												c.pos += 1
+												continue
+											}
+											if c.bs[c.pos] == b'}' {
+												c.pos += 1
+												break
+											}
+											return .None
+										}
+									}
+								} else if SpanEqBytes(bs, resk.start, resk.end, b"pids") {
+									if !c.ExpectByte(b'{') {
+										return .None
+									}
+									c.SkipWs()
+									if c.pos < c.n && c.bs[c.pos] == b'}' {
+										c.pos += 1
+									} else {
+										for {
+											let pk2 = c.ReadStrSpan()
+											if !pk2.ok || !c.ExpectByte(b':') {
+												return .None
+											}
+											if SpanEqBytes(bs, pk2.start, pk2.end, b"limit") {
+												match c.ReadI64() {
+													.Some(v) => {
+														pidsRes.limit = v
+													}
+													.None => return .None
+												}
+											} else if !c.SkipValue() {
+												return .None
+											}
+											c.SkipWs()
+											if c.pos >= c.n {
+												return .None
+											}
+											if c.bs[c.pos] == b',' {
+												c.pos += 1
+												continue
+											}
+											if c.bs[c.pos] == b'}' {
+												c.pos += 1
+												break
+											}
+											return .None
+										}
+									}
+								} else if !c.SkipValue() {
+									return .None
+								}
+								c.SkipWs()
+								if c.pos >= c.n {
+									return .None
+								}
+								if c.bs[c.pos] == b',' {
+									c.pos += 1
+									continue
+								}
+								if c.bs[c.pos] == b'}' {
+									c.pos += 1
+									break
+								}
+								return .None
+							}
+						}
+					} else if SpanEqBytes(bs, lk.start, lk.end, b"seccomp") {
+						if !c.ExpectByte(b'{') {
+							return .None
+						}
+						var hasDefAct = false
+						var defAct = ""
+						var archs: List[String] = []
+						let scCalls: List[OciSeccompSyscall] = []
+						c.SkipWs()
+						if c.pos < c.n && c.bs[c.pos] == b'}' {
+							return .None
+						}
+						for {
+							let sck = c.ReadStrSpan()
+							if !sck.ok || !c.ExpectByte(b':') {
+								return .None
+							}
+							if SpanEqBytes(bs, sck.start, sck.end, b"defaultAction") {
+								match c.ReadStr() {
+									.Some(s) => {
+										defAct = s
+										hasDefAct = true
+									}
+									.None => return .None
+								}
+							} else if SpanEqBytes(bs, sck.start, sck.end, b"architectures") {
+								match c.ReadStringList() {
+									.Some(xs) => {
+										archs = xs
+									}
+									.None => return .None
+								}
+							} else if SpanEqBytes(bs, sck.start, sck.end, b"syscalls") {
+								if !c.ExpectByte(b'[') {
+									return .None
+								}
+								c.SkipWs()
+								if c.pos < c.n && c.bs[c.pos] == b']' {
+									c.pos += 1
+								} else {
+									for {
+										if !c.ExpectByte(b'{') {
+											return .None
+										}
+										var scNames: List[String] = []
+										var hasAct = false
+										var act = ""
+										c.SkipWs()
+										if c.pos < c.n && c.bs[c.pos] == b'}' {
+											return .None
+										}
+										for {
+											let syk = c.ReadStrSpan()
+											if !syk.ok || !c.ExpectByte(b':') {
+												return .None
+											}
+											if SpanEqBytes(bs, syk.start, syk.end, b"names") {
+												match c.ReadStringList() {
+													.Some(xs) => {
+														scNames = xs
+													}
+													.None => return .None
+												}
+											} else if SpanEqBytes(bs, syk.start, syk.end, b"action") {
+												match c.ReadStr() {
+													.Some(s) => {
+														act = s
+														hasAct = true
+													}
+													.None => return .None
+												}
+											} else if !c.SkipValue() {
+												return .None
+											}
+											c.SkipWs()
+											if c.pos >= c.n {
+												return .None
+											}
+											if c.bs[c.pos] == b',' {
+												c.pos += 1
+												continue
+											}
+											if c.bs[c.pos] == b'}' {
+												c.pos += 1
+												break
+											}
+											return .None
+										}
+										if !hasAct {
+											return .None
+										}
+										scCalls.Push(OciSeccompSyscall{ names: scNames; action: act })
+										c.SkipWs()
+										if c.pos >= c.n {
+											return .None
+										}
+										if c.bs[c.pos] == b',' {
+											c.pos += 1
+											continue
+										}
+										if c.bs[c.pos] == b']' {
+											c.pos += 1
+											break
+										}
+										return .None
+									}
+								}
+							} else if !c.SkipValue() {
+								return .None
+							}
+							c.SkipWs()
+							if c.pos >= c.n {
+								return .None
+							}
+							if c.bs[c.pos] == b',' {
+								c.pos += 1
+								continue
+							}
+							if c.bs[c.pos] == b'}' {
+								c.pos += 1
+								break
+							}
+							return .None
+						}
+						if !hasDefAct {
+							return .None
+						}
+						seccompOpt = .Some(OciSeccomp{ defaultAction: defAct; architectures: archs; syscalls: scCalls })
+					} else if !c.SkipValue() {
+						return .None
+					}
+					c.SkipWs()
+					if c.pos >= c.n {
+						return .None
+					}
+					if c.bs[c.pos] == b',' {
+						c.pos += 1
+						continue
+					}
+					if c.bs[c.pos] == b'}' {
+						c.pos += 1
+						break
+					}
+					return .None
+				}
+			}
+		} else if SpanEqBytes(bs, ks.start, ks.end, b"annotations") {
+			match c.ReadStringMap() {
+				.Some(m) => {
+					annotations = m
+				}
+				.None => return .None
+			}
+		} else if !c.SkipValue() {
+			return .None
+		}
+		c.SkipWs()
+		if c.pos >= c.n {
+			return .None
+		}
+		if c.bs[c.pos] == b',' {
+			c.pos += 1
+			continue
+		}
+		if c.bs[c.pos] == b'}' {
+			c.pos += 1
+			break
+		}
+		return .None
+	}
+	c.SkipWs()
+	if c.pos != c.n || !hasVersion || !hasRoot || !hasRootPath || !hasProc {
+		return .None
+	}
+	.Some(OciConfig{
+		ociVersion: ociVersion
+		hostname: hostname
+		root: OciRoot{ path: rootPath; readonly: rootReadonly }
+		process: OciProcess{
+			terminal: terminal
+			user: OciUser{ uid: uid; gid: gid; additionalGids: addGids }
+			args: args
+			env: env
+			cwd: cwd
+			capabilities: caps
+			rlimits: rlimits
+			noNewPrivileges: noNewPriv
+		}
+		mounts: mounts
+		linux: OciLinux{
+			namespaces: namespaces
+			cgroupsPath: cgroupsPath
+			resources: OciResources{ memory: memRes; cpu: cpuRes; pids: pidsRes }
+			maskedPaths: maskedPaths
+			readonlyPaths: readonlyPaths
+			seccomp: seccompOpt
+		}
+		annotations: annotations
+	})
+}
+
+/// Parses an OCI Runtime Spec `config.json` document using a zero-DOM streaming fast path
+/// with seamless `std.json` fallback for escaped strings or malformed-input diagnostics.
 pub fun ParseOciConfig(jsonStr: String) -> OciConfig ! OciError {
 	if jsonStr.Len() > MAX_SPEC_JSON_BYTES {
 		return .Err(NewOciError(.LimitExceeded, "oci.spec: config JSON exceeds maximum allowed size"))
+	}
+	if let .Some(cfg) = TryParseOciConfigStreaming(jsonStr) {
+		try ValidateOciConfig(cfg)
+		return .Ok(cfg)
 	}
 	let doc = match json.Parse(jsonStr) {
 		.Ok(v) => v

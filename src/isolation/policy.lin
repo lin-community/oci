@@ -205,8 +205,7 @@ pub fun ValidateIsolation(cfg: spec.OciConfig, policy: IsolationPolicy) -> Isola
 	// Validate mounts.
 	try ValidateMounts(cfg.mounts)
 
-	// Validate Linux namespaces.
-	let presentNs: List[String] = []
+	// Validate Linux namespaces (zero-alloc direct scan).
 	i = 0
 	for i < cfg.linux.namespaces.Len() {
 		let ns = cfg.linux.namespaces[i]
@@ -216,13 +215,21 @@ pub fun ValidateIsolation(cfg: spec.OciConfig, policy: IsolationPolicy) -> Isola
 				"oci.isolation: joining external/host namespace path forbidden: " + ns.kind + " -> " + ns.path,
 			))
 		}
-		presentNs.Push(ns.kind)
 		i += 1
 	}
 	i = 0
 	for i < policy.requiredNamespaces.Len() {
 		let reqNs = policy.requiredNamespaces[i]
-		if !ListContains(presentNs, reqNs) {
+		var foundNs = false
+		var j: I64 = 0
+		for j < cfg.linux.namespaces.Len() {
+			if cfg.linux.namespaces[j].kind == reqNs {
+				foundNs = true
+				break
+			}
+			j += 1
+		}
+		if !foundNs {
 			return .Err(spec.NewOciError(.PolicyViolation, "oci.isolation: missing required namespace '" + reqNs + "'"))
 		}
 		i += 1

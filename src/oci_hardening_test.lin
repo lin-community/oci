@@ -151,3 +151,39 @@ fun TestConcurrentOciUnpackAndVerifyRace(t: ^testing.Test) {
 		wi += 1
 	}
 }
+
+@Test
+fun TestStreamingOciConfigFallbackAndNormalizedPathEdges(t: ^testing.Test) {
+	// 1. Streaming fast path vs escaped-string fallback parity
+	let baseCfg = OciConfig.DefaultMinimal(["/bin/init", "--port=8080"])
+	let cleanParsed = t.AssertOk(ParseOciConfig(baseCfg.ToJson()))
+	t.Equal(cleanParsed.hostname, "lin-container")
+	t.Equal(cleanParsed.mounts.Len(), 2)
+	t.Equal(cleanParsed.linux.namespaces.Len(), 5)
+
+	// Config with escaped characters and extra unknown fields falls back cleanly to std.json
+	let escapedJson = #"{"ociVersion":"1.2.0","hostname":"esc\u002dhost","extra":{"nested":[1,true,null]},"root":{"path":"rootfs","readonly":true},"process":{"args":["/bin/app","hello\nworld"],"cwd":"/","user":{"uid":1000,"gid":1000}},"annotations":{"k":"v\"1"}}"#
+	let escParsed = t.AssertOk(ParseOciConfig(escapedJson))
+	t.Equal(escParsed.hostname, "esc-host")
+	t.Equal(escParsed.process.args[1], "hello\nworld")
+	t.Equal(escParsed.annotations.GetOr("k", ""), "v\"1")
+
+	// Malformed JSON still fails closed with InvalidSpec
+	let badErr = t.AssertErr(ParseOciConfig(#"{"ociVersion":"1.2.0","root":}"#))
+	t.Equal(badErr.kind, OciErrorKind.InvalidSpec)
+
+	// 2. Multi-slash normalization and leading "./" stripping during layer unpack
+	let normTar = t.AssertOk(PackLayerRaw([tar.Entry.Dir("./etc//conf.d/"), tar.Entry.File("./etc//conf.d///app.ini", "ok=1\n")]))
+	var rf = UnpackedRootfs.New()
+	let stats = t.AssertOk(rf.ApplyLayerBytes(normTar, MEDIA_TYPE_LAYER_TAR, UnpackLimits.Default()))
+	t.Equal(stats.entriesApplied, 2)
+	t.Equal(String.FromBytes(t.AssertOk(rf.ReadFile("etc/conf.d/app.ini")).AsSlice()), "ok=1\n")
+
+	// 3. Constant-time Digest.Verify stack hex decoder rejects non-hex and mismatched bytes
+	let badHex = Digest{
+		algorithm: DIGEST_ALGO_SHA256
+		hex: "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+	}
+	let eHex = t.AssertErr(badHex.Verify(b"payload"))
+	t.Equal(eHex.kind, OciErrorKind.InvalidDigest)
+}

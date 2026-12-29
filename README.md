@@ -48,7 +48,7 @@ Layer 0 (leaf):      oci.spec      (src/spec/{error,digest,runtime_spec,image_sp
 
 ```toml
 [dependencies]
-oci = { pkg = "lin-community/oci", version = "^0.1.0" }
+oci = { pkg = "lin-community/oci", version = "^0.1.2" }
 vmm = { pkg = "lin-community/vmm", version = "^0.1.0" }
 fs_bare = { pkg = "lin-community/fs-bare", version = "^0.1.0" }
 net_bare = { pkg = "lin-community/net-bare", version = "^0.1.0" }
@@ -79,20 +79,20 @@ fun RunContainer(rootfs: oci.UnpackedRootfs) -> oci.ContainerState ! oci.OciErro
 
 ## Benchmarks
 
-Measured with `lin bench --samples 3 --time 150ms .` on `aarch64-macos` (`lin 0.22.0-dev`):
+Measured with `lin bench . --samples 5 --time 200ms` on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`):
 
-| Benchmark | Median | Mean | Throughput | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchOciSpecParseValidate` | `62.5 us` | `60.3 us` | `19.9 MB/s` | `20.8 KB` | `161` |
-| `BenchLayerUnpackGzip` | `80.6 us` | `104.2 us` | `4.3 MB/s` | `37.1 KB` | `146` |
-| `BenchLayerUnpackZstd` | `72.1 us` | `71.1 us` | `4.9 MB/s` | `40.0 KB` | `175` |
+| Benchmark | `0.1.1` | `0.1.2` | Speedup | Heap / Allocs (`0.1.1 -> 0.1.2`) |
+| :--- | ---: | ---: | ---: | ---: |
+| `BenchOciSpecParseValidate` | `51.1 us` (`24.3 MB/s`) | **`14.9 us`** (`83.2 MB/s`) | **3.43×** | `20.9 KB / 162a` -> **`3.4 KB / 50a`** |
+| `BenchLayerUnpackZstd` | `57.7 us` (`6.1 MB/s`) | **`26.1 us`** (`13.5 MB/s`) | **2.21×** | `38.8 KB / 149a` -> **`23.2 KB / 51a`** |
+| `BenchLayerUnpackGzip` | `65.4 us` (`5.4 MB/s`) | **`36.1 us`** (`10.1 MB/s`) | **1.81×** | `37.0 KB / 146a` -> **`19.6 KB / 47a`** |
 
 ## Cross-Target Verification
 
 Passes `lin check --deny-warnings` (`0` warnings) across:
 - `native --include-tests`
-- `--target x86_64-linux`
-- `--target aarch64-linux`
+- `--target x86_64-linux --include-tests`
+- `--target x86_64-windows --include-tests`
 - `--target wasm32-wasi`
 
 ## License

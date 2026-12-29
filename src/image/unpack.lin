@@ -219,20 +219,28 @@ pub fun PackLayerZstd(entries: List[tar.Entry]) -> List[U8] ! spec.OciError {
 
 // --- Strict Anti-Tar-Slip & Anti-Symlink-Escape Validation ---
 
+@Inline
+@NoGC
 fun IsAsciiAlpha(b: U8) -> Bool {
 	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
 }
 
-fun HasForbiddenControlBytes(s: String) -> Bool {
+@NoGC
+fun HasForbiddenControlBytesSlice(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
 	var i: I64 = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
+	for i < n {
+		let b = bs[i]
 		if b == 0u8 || b == b'\\' {
 			return true
 		}
 		i += 1
 	}
 	false
+}
+
+fun HasForbiddenControlBytes(s: String) -> Bool {
+	HasForbiddenControlBytesSlice(s.Bytes())
 }
 
 fun SplitSegments(path: String) -> List[String] {
@@ -275,63 +283,104 @@ fun JoinSegments(segs: List[String]) -> String {
 /// `..` traversal components, and paths exceeding `maxPathLen`.
 /// Leading `./` prefixes are stripped; returns `""` only for a harmless root directory `.` / `./`.
 pub fun ValidateAndNormalizePath(rawPath: String, isDir: Bool, maxPathLen: I64) -> String ! spec.OciError {
-	if rawPath.Len() == 0 {
+	let bs = rawPath.Bytes()
+	let n = bs.Len()
+	if n == 0 {
 		return .Err(spec.NewOciError(.PathTraversal, "oci.image: empty archive entry path"))
 	}
-	if maxPathLen > 0 && rawPath.Len() > maxPathLen {
+	if maxPathLen > 0 && n > maxPathLen {
 		return .Err(spec.NewOciError(.LimitExceeded, "oci.image: archive entry path exceeds maxPathLen"))
 	}
-	if HasForbiddenControlBytes(rawPath) {
+	if HasForbiddenControlBytesSlice(bs) {
 		return .Err(spec.NewOciError(.PathTraversal, "oci.image: path contains NUL or backslash"))
 	}
-	if rawPath.ByteAt(0) == b'/' {
+	if bs[0] == b'/' {
 		return .Err(spec.NewOciError(.PathTraversal, "oci.image: absolute path forbidden in layer: " + rawPath))
 	}
-	if rawPath.Len() >= 2 && IsAsciiAlpha(rawPath.ByteAt(0)) && rawPath.ByteAt(1) == b':' {
+	if n >= 2 && IsAsciiAlpha(bs[0]) && bs[1] == b':' {
 		return .Err(spec.NewOciError(.PathTraversal, "oci.image: drive-letter path forbidden in layer: " + rawPath))
 	}
 
 	// Strip optional leading "./" prefixes used by standard tar builders.
-	var p = rawPath
-	for p.StartsWith("./") {
-		p = p[2..p.Len()]
+	var start: I64 = 0
+	for start + 1 < n && bs[start] == b'.' && bs[start + 1] == b'/' {
+		start += 2
 	}
-	if p == "" || p == "." {
+	if start == n || (n - start == 1 && bs[start] == b'.') {
 		if isDir {
 			return .Ok("")
 		}
 		return .Err(spec.NewOciError(.PathTraversal, "oci.image: non-directory entry cannot target root '.'"))
 	}
+
 	// Strip trailing slashes for directories; reject trailing slash on non-directories.
+	var end = n
 	var hadTrailingSlash = false
-	for p.Len() > 0 && p.ByteAt(p.Len() - 1) == b'/' {
+	for end > start && bs[end - 1] == b'/' {
 		hadTrailingSlash = true
-		p = p[0..p.Len() - 1]
+		end -= 1
 	}
 	if hadTrailingSlash && !isDir {
 		return .Err(spec.NewOciError(.PathTraversal, "oci.image: non-directory entry ends with '/'"))
 	}
-	if p.Len() == 0 {
+	if end <= start {
 		return .Err(spec.NewOciError(.PathTraversal, "oci.image: empty path after normalization"))
 	}
 
-	let segs = SplitSegments(p)
-	if segs.Len() == 0 {
-		return .Err(spec.NewOciError(.PathTraversal, "oci.image: empty path segments"))
-	}
-	var i: I64 = 0
-	for i < segs.Len() {
-		let seg = segs[i]
-		if seg == "." || seg == ".." {
-			return .Err(spec.NewOciError(.PathTraversal, "oci.image: path traversal segment forbidden: " + rawPath))
-		}
-		if seg.Len() >= 2 && IsAsciiAlpha(seg.ByteAt(0)) && seg.ByteAt(1) == b':' {
-			return .Err(spec.NewOciError(.PathTraversal, "oci.image: drive prefix segment forbidden: " + rawPath))
+	// Single-pass segment validation (no SplitSegments/JoinSegments allocs on clean paths).
+	var hasMultiSlash = false
+	var segCount: I64 = 0
+	var segStart = start
+	var i = start
+	for i <= end {
+		if i == end || bs[i] == b'/' {
+			let segLen = i - segStart
+			if segLen == 0 {
+				hasMultiSlash = true
+			} else {
+				if (segLen == 1 && bs[segStart] == b'.') ||
+						(segLen == 2 && bs[segStart] == b'.' && bs[segStart + 1] == b'.') {
+					return .Err(spec.NewOciError(.PathTraversal, "oci.image: path traversal segment forbidden: " + rawPath))
+				}
+				if segLen >= 2 && IsAsciiAlpha(bs[segStart]) && bs[segStart + 1] == b':' {
+					return .Err(spec.NewOciError(.PathTraversal, "oci.image: drive prefix segment forbidden: " + rawPath))
+				}
+				segCount += 1
+			}
+			segStart = i + 1
 		}
 		i += 1
 	}
+	if segCount == 0 {
+		return .Err(spec.NewOciError(.PathTraversal, "oci.image: empty path segments"))
+	}
 
-	let normalized = JoinSegments(segs)
+	let normalized = if !hasMultiSlash {
+		if start == 0 && end == n {
+			rawPath
+		} else {
+			rawPath[start..end]
+		}
+	} else {
+		let sb = StringBuilder.WithCapacity(end - start)
+		var firstSeg = true
+		segStart = start
+		i = start
+		for i <= end {
+			if i == end || bs[i] == b'/' {
+				if i > segStart {
+					if !firstSeg {
+						sb.AppendByte(b'/')
+					}
+					sb.Append(rawPath[segStart..i])
+					firstSeg = false
+				}
+				segStart = i + 1
+			}
+			i += 1
+		}
+		sb.Build()
+	}
 	if !tar.IsSafePath(normalized) {
 		return .Err(spec.NewOciError(.PathTraversal, "oci.image: tar.IsSafePath rejected entry: " + rawPath))
 	}
@@ -453,35 +502,30 @@ def UnpackedRootfs {
 	}
 
 	fun EnsureNoSymlinkAncestor(self, normPath: String) -> Unit ! spec.OciError {
-		let segs = SplitSegments(normPath)
-		if segs.Len() <= 1 {
-			return .Ok(.())
-		}
-		let sb = StringBuilder.New()
+		let bs = normPath.Bytes()
+		let n = bs.Len()
 		var i: I64 = 0
-		for i + 1 < segs.Len() {
-			if i > 0 {
-				sb.AppendByte(b'/')
-			}
-			sb.Append(segs[i])
-			let prefix = sb.Build()
-			match self.entries.Get(prefix) {
-				.Some(existing) => {
-					if existing.kind == .Symlink {
-						return .Err(spec.NewOciError(
-							.SymlinkEscape,
-							"oci.image: refusing to traverse through symlink ancestor '" +
-								prefix + "' for '" + normPath + "'",
-						))
+		for i < n {
+			if bs[i] == b'/' {
+				let prefix = normPath[0..i]
+				match self.entries.Get(prefix) {
+					.Some(existing) => {
+						if existing.kind == .Symlink {
+							return .Err(spec.NewOciError(
+								.SymlinkEscape,
+								"oci.image: refusing to traverse through symlink ancestor '" +
+									prefix + "' for '" + normPath + "'",
+							))
+						}
+						if existing.kind == .Regular {
+							return .Err(spec.NewOciError(
+								.PathTraversal,
+								"oci.image: ancestor '" + prefix + "' is a regular file, not a directory",
+							))
+						}
 					}
-					if existing.kind == .Regular {
-						return .Err(spec.NewOciError(
-							.PathTraversal,
-							"oci.image: ancestor '" + prefix + "' is a regular file, not a directory",
-						))
-					}
+					.None => {}
 				}
-				.None => {}
 			}
 			i += 1
 		}
@@ -489,28 +533,23 @@ def UnpackedRootfs {
 	}
 
 	fun EnsureParentDirs(var self, normPath: String) {
-		let segs = SplitSegments(normPath)
-		if segs.Len() <= 1 {
-			return
-		}
-		let sb = StringBuilder.New()
+		let bs = normPath.Bytes()
+		let n = bs.Len()
 		var i: I64 = 0
-		for i + 1 < segs.Len() {
-			if i > 0 {
-				sb.AppendByte(b'/')
-			}
-			sb.Append(segs[i])
-			let prefix = sb.Build()
-			if !self.entries.Has(prefix) {
-				self.entries.Set(prefix, UnpackedEntry{
-					path: prefix
-					kind: .Directory
-					mode: 0o755
-					uid: 0
-					gid: 0
-					linkTarget: ""
-					data: []
-				})
+		for i < n {
+			if bs[i] == b'/' {
+				let prefix = normPath[0..i]
+				if !self.entries.Has(prefix) {
+					self.entries.Set(prefix, UnpackedEntry{
+						path: prefix
+						kind: .Directory
+						mode: 0o755
+						uid: 0
+						gid: 0
+						linkTarget: ""
+						data: []
+					})
+				}
 			}
 			i += 1
 		}
@@ -518,17 +557,13 @@ def UnpackedRootfs {
 
 	fun RemoveSubtree(var self, targetPath: String) {
 		let prefix = targetPath + "/"
-		let keys = self.entries.Keys()
 		let toDelete: List[String] = []
-		var i: I64 = 0
-		for i < keys.Len() {
-			let k = keys[i]
+		for k, _ in self.entries {
 			if k == targetPath || k.StartsWith(prefix) {
 				toDelete.Push(k)
 			}
-			i += 1
 		}
-		i = 0
+		var i: I64 = 0
 		for i < toDelete.Len() {
 			let k = toDelete[i]
 			match self.entries.Get(k) {
@@ -548,17 +583,13 @@ def UnpackedRootfs {
 		} else {
 			dirPath + "/"
 		}
-		let keys = self.entries.Keys()
 		let toDelete: List[String] = []
-		var i: I64 = 0
-		for i < keys.Len() {
-			let k = keys[i]
+		for k, _ in self.entries {
 			if prefix.Len() == 0 || k.StartsWith(prefix) {
 				toDelete.Push(k)
 			}
-			i += 1
 		}
-		i = 0
+		var i: I64 = 0
 		for i < toDelete.Len() {
 			let k = toDelete[i]
 			match self.entries.Get(k) {
@@ -587,15 +618,17 @@ def UnpackedRootfs {
 			.Err(e) => return .Err(spec.NewOciError(.InvalidArchive, "oci.image: tar decode failed: " + e.ToString()))
 		}
 
-		// Two-pass OCI whiteout semantics within a layer:
+		// Two-pass OCI whiteout semantics within a layer (validate & normalize each path once):
 		// 1. Validate every entry & apply `.wh..wh..opq` opaque markers first so files in the same layer survive.
 		// 2. Apply single `.wh.<name>` whiteouts and regular/dir/symlink entries.
+		let entryCount = tarEntries.Len()
+		let normPaths = List[String].WithCapacity(entryCount)
 		var applied: I64 = 0
 		var whiteouts: I64 = 0
 		var opaqueCleared: I64 = 0
 
 		var i: I64 = 0
-		for i < tarEntries.Len() {
+		for i < entryCount {
 			let entry = tarEntries[i]
 			self.totalEntriesProcessed += 1
 			if limits.maxEntryCount > 0 && self.totalEntriesProcessed > limits.maxEntryCount {
@@ -604,36 +637,37 @@ def UnpackedRootfs {
 
 			let isDir = entry.kind == .Directory
 			let norm = try ValidateAndNormalizePath(entry.path, isDir, limits.maxPathLen)
+			normPaths.Push(norm)
 			if norm.Len() == 0 {
 				i += 1
 				continue
 			}
 
-			let parts = SplitParentAndBase(norm)
-			let parentDir = parts.0
-			let baseName = parts.1
-
-			if baseName == WHITEOUT_OPAQUE {
-				try self.EnsureNoSymlinkAncestor(norm)
-				self.ClearDirectoryChildren(parentDir)
-				if parentDir.Len() > 0 && !self.entries.Has(parentDir) {
-					self.EnsureParentDirs(norm)
+			if norm.EndsWith(WHITEOUT_OPAQUE) {
+				let parts = SplitParentAndBase(norm)
+				let parentDir = parts.0
+				let baseName = parts.1
+				if baseName == WHITEOUT_OPAQUE {
+					try self.EnsureNoSymlinkAncestor(norm)
+					self.ClearDirectoryChildren(parentDir)
+					if parentDir.Len() > 0 && !self.entries.Has(parentDir) {
+						self.EnsureParentDirs(norm)
+					}
+					opaqueCleared += 1
+					self.opaqueDirsCleared += 1
 				}
-				opaqueCleared += 1
-				self.opaqueDirsCleared += 1
 			}
 			i += 1
 		}
 
 		i = 0
-		for i < tarEntries.Len() {
-			let entry = tarEntries[i]
-			let isDir = entry.kind == .Directory
-			let norm = try ValidateAndNormalizePath(entry.path, isDir, limits.maxPathLen)
+		for i < entryCount {
+			let norm = normPaths[i]
 			if norm.Len() == 0 {
 				i += 1
 				continue
 			}
+			let entry = tarEntries[i]
 
 			let parts = SplitParentAndBase(norm)
 			let parentDir = parts.0
@@ -704,7 +738,7 @@ def UnpackedRootfs {
 					uid: entry.uid
 					gid: entry.gid
 					linkTarget: ""
-					data: CloneBlobBytes(entry.data.AsSlice())
+					data: entry.data
 				})
 				self.totalFileBytes = nextTotal
 			} else if entry.kind == .Directory {
