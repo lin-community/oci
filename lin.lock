@@ -5,18 +5,18 @@ version = 1
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
 requested = "version:^0.3.6"
-rev = "b0865a991579fa8ea768bd3d45bde9497ca2f3fa"
+rev = "bf436ccde73006ebed00090c78f492d3356d4c3d"
 pkg = "lin-community/bytes"
-version = "0.3.8"
+version = "0.3.9"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "fs_bare"
 git = "https://github.com/lin-community/fs-bare.git"
 requested = "version:^0.1.0"
-rev = "263cece0347e56a7aaea1eece9f69df9a3de2897"
+rev = "9a70d755bc6004b2fea3714854030fb832c47dcb"
 pkg = "lin-community/fs-bare"
-version = "0.1.1"
+version = "0.1.2"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["storage"]
 
@@ -24,9 +24,9 @@ deps = ["storage"]
 name = "gzip"
 git = "https://github.com/lin-community/gzip.git"
 requested = "version:^0.3.1"
-rev = "80cbb61c094278fee5d8d476a7979c2ed66a965f"
+rev = "85c16619b4c641a76575358cae6939a332ab5ed6"
 pkg = "lin-community/gzip"
-version = "0.3.4"
+version = "0.3.5"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes"]
 
@@ -34,9 +34,9 @@ deps = ["bytes"]
 name = "net_bare"
 git = "https://github.com/lin-community/net-bare.git"
 requested = "version:^0.1.0"
-rev = "4b02b99b65dd3d280c3d37d85f6f944beef0ab31"
+rev = "1ebff4ace3cbb7e45d7f8a3e9f1728a867f9f4dd"
 pkg = "lin-community/net-bare"
-version = "0.1.1"
+version = "0.1.2"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes", "net_pkt"]
 
@@ -44,27 +44,27 @@ deps = ["bytes", "net_pkt"]
 name = "net_pkt"
 git = "https://github.com/lin-community/net-pkt.git"
 requested = "version:^0.1.1"
-rev = "618fa1aaccfa6888d60d63900fd665eb3b20dd98"
+rev = "ff93c7e1f29ef637faedeecf642c1572db25fcd3"
 pkg = "lin-community/net-pkt"
-version = "0.1.1"
+version = "0.1.2"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "pqc"
 git = "https://github.com/lin-community/pqc.git"
 requested = "version:>=0.2.0"
-rev = "7ad1b2a838d594cedea23315a9287a87c4056cef"
+rev = "0110637cbefb8baa5005529a9624f7feb5946512"
 pkg = "lin-community/pqc"
-version = "0.2.4"
+version = "0.2.5"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "s3"
 git = "https://github.com/lin-community/s3.git"
 requested = "version:^0.3.1"
-rev = "a0f42d360b838e0df5887b072700e3560b2fbfea"
+rev = "e7c1ad949c79ffac366b921993832584497e2013"
 pkg = "lin-community/s3"
-version = "0.3.3"
+version = "0.3.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["tls"]
 
@@ -72,18 +72,18 @@ deps = ["tls"]
 name = "storage"
 git = "https://github.com/lin-community/storage.git"
 requested = "version:>=0.1.0"
-rev = "6f3f364b23813184537189c30cca7ee51ca03db2"
+rev = "99175993e5eea20741b9dc69eb7b914f54208dc8"
 pkg = "lin-community/storage"
-version = "0.1.3"
+version = "0.1.4"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "tar"
 git = "https://github.com/lin-community/tar.git"
 requested = "version:^0.2.1"
-rev = "08c51538f95a60e4944e3e4f42b1013b85e1467d"
+rev = "88028adff541ffb42822b20a89dc3ef9c4b6bd46"
 pkg = "lin-community/tar"
-version = "0.2.3"
+version = "0.2.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes"]
 
@@ -91,9 +91,9 @@ deps = ["bytes"]
 name = "tls"
 git = "https://github.com/lin-community/tls.git"
 requested = "version:>=0.5.0"
-rev = "d95d4c82ecd72e8fb2165f38a26d5dcf4c760b31"
+rev = "6c90be2a6df6f8ea8a85ed13ee0b8308b1f0128b"
 pkg = "lin-community/tls"
-version = "0.5.2"
+version = "0.5.3"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["pqc"]
 
@@ -111,7 +111,7 @@ deps = ["fs_bare", "net_bare"]
 name = "zstd_pure"
 git = "https://github.com/lin-community/zstd-pure.git"
 requested = "version:^0.2.4"
-rev = "636fd59f8827639c3fbb03f2fd754bf66404403a"
+rev = "3b2229bae21bde83ee8d8c534c8ded864997bb4e"
 pkg = "lin-community/zstd-pure"
-version = "0.2.7"
+version = "0.2.8"
 registry = "https://linlang-dev.github.io/packages"
