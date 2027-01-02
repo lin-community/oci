@@ -1,0 +1,49 @@
+# oci (v0.1.4) — Pure-Lin OCI / MicroVM Container Runtime & Image Unpacker
+
+> Pure-Lin (`[pure]`, 0 FFI, strictly acyclic 4-layer DAG), Apache-2.0, requires `Lin >= 0.22.0`.
+> Repo: https://github.com/lin-community/oci
+
+## 1. Installation & Dependencies
+```toml
+[dependencies]
+oci = { pkg = "lin-community/oci", version = "^0.1.4" }
+vmm = { pkg = "lin-community/vmm", version = "^0.1.0" }
+fs_bare = { pkg = "lin-community/fs-bare", version = "^0.1.0" }
+net_bare = { pkg = "lin-community/net-bare", version = "^0.1.0" }
+```
+- Zero-duplication pure-Lin deps: `vmm`, `tar`, `gzip`, `zstd-pure`, `s3`, `fs-bare`, `net-bare`, `bytes`.
+
+## 2. Core Public API (`import oci`, `import oci.runtime`)
+- **Spec (`oci.spec`)**: OCI Runtime Spec v1.0/1.2 (`OciConfig`, `ContainerState`) & Image Spec v1.0/1.1 (`ImageIndex`, `ImageManifest`, `Descriptor`), constant-time `sha256:` `Digest` verification (`std.crypto.Sha256` + `ConstantTimeEq`), `OciError`.
+- **Image Unpacker (`oci.image`)**: `BlobStore`, `BlobSource`, `S3BlobSourceConfig` (SigV4), `S3RegistryBlobSource` (`[HAS_NET]`), hardened `.tar`/`.tar.gz`/`.tar.zst` layer unpacker with OCI whiteout (`.wh.*`, `.wh..wh..opq`), traversal/symlink-pivot rejection, and decompression-bomb caps.
+- **Isolation Policy (`oci.isolation`)**: Default-deny validator rejecting dangerous capabilities (`CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, `CAP_SYS_MODULE`, `CAP_NET_ADMIN`, `CAP_BPF`), enforcing RO rootfs, `noNewPrivileges`, non-root UID/GID, isolated namespaces, seccomp, and bounded cgroups/rlimits.
+- **Runtime (`oci.runtime`)**: `ContainerManager[B, D, N]` (`DefaultStrict`, `Create`, `Start`, `Step`, `State`, `Kill`, `Delete`, `List`), `MaterializeRootfsToFsBare`, `NewContainerLoopbackNic`, `BuildSyntheticInitElf64`.
+
+## 3. Quick Start
+```lin
+import fs_bare
+import net_bare
+import oci
+import oci.runtime as oci_rt
+import vmm
+
+let disk = try oci.MaterializeRootfsToFsBare(rootfs, oci.DEFAULT_ROOTFS_BLOCKS)
+let nic = oci_rt.NewContainerLoopbackNic([0x02u8, 0x00u8, 0x00u8, 0x10u8, 0x20u8, 0x30u8], net_bare.DEFAULT_MTU)
+let initElf = oci_rt.BuildSyntheticInitElf64(.Aarch64, vmm.DEFAULT_RAM_BASE, 0)
+
+var mgr = oci_rt.ContainerManager[vmm.MockHypervisorBackend, fs_bare.MemoryBlockDevice, net_bare.LoopbackNetDevice].DefaultStrict()
+var hyp = vmm.MockHypervisorBackend.New()
+let cfg = oci.OciConfig.DefaultMinimal(["/bin/init"])
+_ = try mgr.Create(oci.ContainerCreateOptions.New("app-01", "/bundles/app-01", cfg), var hyp, disk.device, nic, initElf.AsSlice())
+_ = try mgr.Start("app-01", 16u64)
+try mgr.Delete("app-01", false)
+```
+
+## 4. Verified Benchmarks (`Lin 0.22.0`, `aarch64-macos`, `--opt speed --samples 3 --time 100ms`)
+- `BenchOciSpecParseValidate`: `13.2 us` (`93.9 MB/s`, `2.8 KB / 36 allocs`, `-26.4%` vs `0.1.3`)
+- `BenchLayerUnpackZstd`: `26.1 us` (`13.4 MB/s`, `24.8 KB / 51 allocs`, `-22.7%`)
+- `BenchLayerUnpackGzip`: `27.8 us` (`13.1 MB/s`, `21.1 KB / 47 allocs`, `-4.8%`)
+
+## 5. Known Limitations
+- Pure-Lin microVM orchestrator over `vmm.backend.HypervisorBackend` DIP; does not call host Linux `clone`/`pivot_root`/`cgroups` directly (hardware ioctls belong in external `kvm`/`hvf` backends).
+- Registry fetch currently uses S3 blob mirrors (`lin-community/s3`); full OCI Distribution Spec v1.1 OAuth2 registry pull is planned for `0.2.x`.
