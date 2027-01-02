@@ -1,0 +1,402 @@
+//! Streaming RFC 8259 parsers for the OCI `linux` section (`namespaces`, `resources`, `seccomp`).
+
+fun EmptyOciLinux() -> OciLinux {
+	OciLinux{
+		namespaces: []
+		cgroupsPath: ""
+		resources: OciResources{
+			memory: OciMemoryResources{ limit: 0; reservation: 0; swap: 0 }
+			cpu: OciCpuResources{
+				shares: 0u64
+				quota: 0
+				period: 0u64
+				cpus: ""
+			}
+			pids: OciPidsResources{ limit: 0 }
+		}
+		maskedPaths: []
+		readonlyPaths: []
+		seccomp: .None
+	}
+}
+
+fun ParseOneNamespaceStream(var c: OciJsonCursor) -> ?OciNamespace {
+	if !c.ExpectByte(b'{') || c.ExpectByte(b'}') {
+		return .None
+	}
+	var hasType = false
+	var nsKind = ""
+	var nsPath = ""
+	for {
+		let nk = c.ReadStrSpan()
+		if !nk.ok || !c.ExpectByte(b':') {
+			return .None
+		}
+		if SpanEqBytes(c.bs, nk.start, nk.end, b"type") {
+			match c.ReadStr() {
+				.Some(s) => {
+					nsKind = s
+					hasType = true
+				}
+				.None => return .None
+			}
+		} else if SpanEqBytes(c.bs, nk.start, nk.end, b"path") {
+			match c.ReadStr() {
+				.Some(s) => {
+					nsPath = s
+				}
+				.None => return .None
+			}
+		} else if !c.SkipValue() {
+			return .None
+		}
+		let d = c.ConsumeDelim(b'}')
+		if d == 1 {
+			continue
+		}
+		if d != 0 || !hasType {
+			return .None
+		}
+		return .Some(OciNamespace{ kind: nsKind; path: nsPath })
+	}
+}
+
+fun ParseOciNamespacesStream(var c: OciJsonCursor, out: List[OciNamespace]) -> Bool {
+	if !c.ExpectByte(b'[') {
+		return false
+	}
+	if c.ExpectByte(b']') {
+		return true
+	}
+	for {
+		match ParseOneNamespaceStream(var c) {
+			.Some(ns) => out.Push(ns)
+			.None => return false
+		}
+		let d = c.ConsumeDelim(b']')
+		if d == 1 {
+			continue
+		}
+		return d == 0
+	}
+}
+
+fun ParseMemoryResStream(var c: OciJsonCursor, var mem: OciMemoryResources) -> Bool {
+	if !c.ExpectByte(b'{') {
+		return false
+	}
+	if c.ExpectByte(b'}') {
+		return true
+	}
+	for {
+		let mk = c.ReadStrSpan()
+		if !mk.ok || !c.ExpectByte(b':') {
+			return false
+		}
+		if SpanEqBytes(c.bs, mk.start, mk.end, b"limit") {
+			match c.ReadI64() {
+				.Some(v) => {
+					mem.limit = v
+				}
+				.None => return false
+			}
+		} else if SpanEqBytes(c.bs, mk.start, mk.end, b"reservation") {
+			match c.ReadI64() {
+				.Some(v) => {
+					mem.reservation = v
+				}
+				.None => return false
+			}
+		} else if SpanEqBytes(c.bs, mk.start, mk.end, b"swap") {
+			match c.ReadI64() {
+				.Some(v) => {
+					mem.swap = v
+				}
+				.None => return false
+			}
+		} else if !c.SkipValue() {
+			return false
+		}
+		let d = c.ConsumeDelim(b'}')
+		if d == 1 {
+			continue
+		}
+		return d == 0
+	}
+}
+
+fun ParseCpuResStream(var c: OciJsonCursor, var cpu: OciCpuResources) -> Bool {
+	if !c.ExpectByte(b'{') {
+		return false
+	}
+	if c.ExpectByte(b'}') {
+		return true
+	}
+	for {
+		let ck = c.ReadStrSpan()
+		if !ck.ok || !c.ExpectByte(b':') {
+			return false
+		}
+		if SpanEqBytes(c.bs, ck.start, ck.end, b"shares") {
+			match c.ReadI64() {
+				.Some(v) => {
+					if v < 0 {
+						return false
+					}
+					cpu.shares = v as U64
+				}
+				.None => return false
+			}
+		} else if SpanEqBytes(c.bs, ck.start, ck.end, b"quota") {
+			match c.ReadI64() {
+				.Some(v) => {
+					cpu.quota = v
+				}
+				.None => return false
+			}
+		} else if SpanEqBytes(c.bs, ck.start, ck.end, b"period") {
+			match c.ReadI64() {
+				.Some(v) => {
+					if v < 0 {
+						return false
+					}
+					cpu.period = v as U64
+				}
+				.None => return false
+			}
+		} else if SpanEqBytes(c.bs, ck.start, ck.end, b"cpus") {
+			match c.ReadStr() {
+				.Some(s) => {
+					cpu.cpus = s
+				}
+				.None => return false
+			}
+		} else if !c.SkipValue() {
+			return false
+		}
+		let d = c.ConsumeDelim(b'}')
+		if d == 1 {
+			continue
+		}
+		return d == 0
+	}
+}
+
+fun ParsePidsResStream(var c: OciJsonCursor, var pids: OciPidsResources) -> Bool {
+	if !c.ExpectByte(b'{') {
+		return false
+	}
+	if c.ExpectByte(b'}') {
+		return true
+	}
+	for {
+		let pk = c.ReadStrSpan()
+		if !pk.ok || !c.ExpectByte(b':') {
+			return false
+		}
+		if SpanEqBytes(c.bs, pk.start, pk.end, b"limit") {
+			match c.ReadI64() {
+				.Some(v) => {
+					pids.limit = v
+				}
+				.None => return false
+			}
+		} else if !c.SkipValue() {
+			return false
+		}
+		let d = c.ConsumeDelim(b'}')
+		if d == 1 {
+			continue
+		}
+		return d == 0
+	}
+}
+
+fun ParseOciResourcesStream(var c: OciJsonCursor, var res: OciResources) -> Bool {
+	if !c.ExpectByte(b'{') {
+		return false
+	}
+	if c.ExpectByte(b'}') {
+		return true
+	}
+	for {
+		let resk = c.ReadStrSpan()
+		if !resk.ok || !c.ExpectByte(b':') {
+			return false
+		}
+		if SpanEqBytes(c.bs, resk.start, resk.end, b"memory") {
+			if !ParseMemoryResStream(var c, var res.memory) {
+				return false
+			}
+		} else if SpanEqBytes(c.bs, resk.start, resk.end, b"cpu") {
+			if !ParseCpuResStream(var c, var res.cpu) {
+				return false
+			}
+		} else if SpanEqBytes(c.bs, resk.start, resk.end, b"pids") {
+			if !ParsePidsResStream(var c, var res.pids) {
+				return false
+			}
+		} else if !c.SkipValue() {
+			return false
+		}
+		let d = c.ConsumeDelim(b'}')
+		if d == 1 {
+			continue
+		}
+		return d == 0
+	}
+}
+
+fun ParseOneSeccompSyscallStream(var c: OciJsonCursor) -> ?OciSeccompSyscall {
+	if !c.ExpectByte(b'{') || c.ExpectByte(b'}') {
+		return .None
+	}
+	let scNames: List[String] = []
+	var hasAct = false
+	var act = ""
+	for {
+		let syk = c.ReadStrSpan()
+		if !syk.ok || !c.ExpectByte(b':') {
+			return .None
+		}
+		if SpanEqBytes(c.bs, syk.start, syk.end, b"names") {
+			if !c.ReadStringListInto(scNames) {
+				return .None
+			}
+		} else if SpanEqBytes(c.bs, syk.start, syk.end, b"action") {
+			match c.ReadStr() {
+				.Some(s) => {
+					act = s
+					hasAct = true
+				}
+				.None => return .None
+			}
+		} else if !c.SkipValue() {
+			return .None
+		}
+		let d = c.ConsumeDelim(b'}')
+		if d == 1 {
+			continue
+		}
+		if d != 0 || !hasAct {
+			return .None
+		}
+		return .Some(OciSeccompSyscall{ names: scNames; action: act })
+	}
+}
+
+fun ParseSeccompSyscallsStream(var c: OciJsonCursor, out: List[OciSeccompSyscall]) -> Bool {
+	if !c.ExpectByte(b'[') {
+		return false
+	}
+	if c.ExpectByte(b']') {
+		return true
+	}
+	for {
+		match ParseOneSeccompSyscallStream(var c) {
+			.Some(rule) => out.Push(rule)
+			.None => return false
+		}
+		let d = c.ConsumeDelim(b']')
+		if d == 1 {
+			continue
+		}
+		return d == 0
+	}
+}
+
+fun ParseOciSeccompStream(var c: OciJsonCursor) -> ?OciSeccomp {
+	if !c.ExpectByte(b'{') || c.ExpectByte(b'}') {
+		return .None
+	}
+	var hasDefAct = false
+	var defAct = ""
+	let archs: List[String] = []
+	let scCalls: List[OciSeccompSyscall] = []
+	for {
+		let sck = c.ReadStrSpan()
+		if !sck.ok || !c.ExpectByte(b':') {
+			return .None
+		}
+		if SpanEqBytes(c.bs, sck.start, sck.end, b"defaultAction") {
+			match c.ReadStr() {
+				.Some(s) => {
+					defAct = s
+					hasDefAct = true
+				}
+				.None => return .None
+			}
+		} else if SpanEqBytes(c.bs, sck.start, sck.end, b"architectures") {
+			if !c.ReadStringListInto(archs) {
+				return .None
+			}
+		} else if SpanEqBytes(c.bs, sck.start, sck.end, b"syscalls") {
+			if !ParseSeccompSyscallsStream(var c, scCalls) {
+				return .None
+			}
+		} else if !c.SkipValue() {
+			return .None
+		}
+		let d = c.ConsumeDelim(b'}')
+		if d == 1 {
+			continue
+		}
+		if d != 0 || !hasDefAct {
+			return .None
+		}
+		return .Some(OciSeccomp{ defaultAction: defAct; architectures: archs; syscalls: scCalls })
+	}
+}
+
+fun ParseOciLinuxStream(var c: OciJsonCursor, var linux: OciLinux) -> Bool {
+	if !c.ExpectByte(b'{') {
+		return false
+	}
+	if c.ExpectByte(b'}') {
+		return true
+	}
+	for {
+		let lk = c.ReadStrSpan()
+		if !lk.ok || !c.ExpectByte(b':') {
+			return false
+		}
+		if SpanEqBytes(c.bs, lk.start, lk.end, b"cgroupsPath") {
+			match c.ReadStr() {
+				.Some(s) => {
+					linux.cgroupsPath = s
+				}
+				.None => return false
+			}
+		} else if SpanEqBytes(c.bs, lk.start, lk.end, b"maskedPaths") {
+			if !c.ReadStringListInto(linux.maskedPaths) {
+				return false
+			}
+		} else if SpanEqBytes(c.bs, lk.start, lk.end, b"readonlyPaths") {
+			if !c.ReadStringListInto(linux.readonlyPaths) {
+				return false
+			}
+		} else if SpanEqBytes(c.bs, lk.start, lk.end, b"namespaces") {
+			if !ParseOciNamespacesStream(var c, linux.namespaces) {
+				return false
+			}
+		} else if SpanEqBytes(c.bs, lk.start, lk.end, b"resources") {
+			if !ParseOciResourcesStream(var c, var linux.resources) {
+				return false
+			}
+		} else if SpanEqBytes(c.bs, lk.start, lk.end, b"seccomp") {
+			match ParseOciSeccompStream(var c) {
+				.Some(sc) => {
+					linux.seccomp = .Some(sc)
+				}
+				.None => return false
+			}
+		} else if !c.SkipValue() {
+			return false
+		}
+		let d = c.ConsumeDelim(b'}')
+		if d == 1 {
+			continue
+		}
+		return d == 0
+	}
+}

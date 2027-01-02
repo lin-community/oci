@@ -67,6 +67,9 @@ jobs:
       - name: Run tests
         run: lin test --no-cache -v .
 
+      - name: Run tests (--opt speed)
+        run: lin test --no-cache --opt speed -v .
+
       - name: Race tests (Linux)
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
@@ -76,29 +79,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if grep -rnE 'std\.ffi|core\.ffi|@Extern|@Link' src/ --exclude='*_test.lin'; then
-            echo "::error::Non-pure construct detected in non-test src/"
+          if grep -rnE 'std\.ffi|core\.ffi|@Extern|@Link|\bunsafe\b' src/ --exclude='*_test.lin'; then
+            echo "::error::Non-pure or unsafe construct detected in non-test src/"
             exit 1
           fi
           python3 - <<'PY'
-          import pathlib, re, sys
-          missing = []
+          import pathlib, sys
+          oversized = []
           for p in sorted(pathlib.Path("src").rglob("*.lin")):
               if p.name.endswith("_test.lin") or p.name.endswith("_bench_test.lin"):
                   continue
               lines = p.read_text(encoding="utf-8").splitlines()
-              for i, line in enumerate(lines):
-                  s = line.strip()
-                  if s.startswith("//"):
-                      continue
-                  if re.search(r"\bunsafe\b", line):
-                      ctx = "\n".join(lines[max(0, i - 3):i + 1])
-                      if "SAFETY:" not in ctx:
-                          missing.append(f"{p}:{i + 1}: {s}")
-          if missing:
-              print("ERROR: unsafe usage missing // SAFETY: comment:")
-              for m in missing:
-                  print(" ", m)
+              if len(lines) > 600:
+                  oversized.append(f"{p}: {len(lines)} lines")
+          if oversized:
+              print("ERROR: non-test file exceeds 600 lines:")
+              for o in oversized:
+                  print(" ", o)
               sys.exit(1)
-          print("All non-test unsafe usages annotated with // SAFETY:.")
+          print("All non-test files <= 600 lines with 0 unsafe.")
           PY

@@ -48,7 +48,7 @@ Layer 0 (叶子):      oci.spec      (src/spec/{error,digest,runtime_spec,image_
 
 ```toml
 [dependencies]
-oci = { pkg = "lin-community/oci", version = "^0.1.2" }
+oci = { pkg = "lin-community/oci", version = "^0.1.4" }
 vmm = { pkg = "lin-community/vmm", version = "^0.1.0" }
 fs_bare = { pkg = "lin-community/fs-bare", version = "^0.1.0" }
 net_bare = { pkg = "lin-community/net-bare", version = "^0.1.0" }
@@ -79,13 +79,13 @@ fun RunContainer(rootfs: oci.UnpackedRootfs) -> oci.ContainerState ! oci.OciErro
 
 ## 基准测试
 
-在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`）上执行 `lin bench . --samples 5 --time 200ms`：
+在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0`）上执行 `lin bench --opt speed --samples 3 --time 100ms .`：
 
-| 基准项 | `0.1.1` | `0.1.2` | 加速比 | 堆分配 (`0.1.1 -> 0.1.2`) |
+| 基准项 | `0.1.3` | `0.1.4` | 变化 | 堆分配 (`0.1.3 -> 0.1.4`) |
 | :--- | ---: | ---: | ---: | ---: |
-| `BenchOciSpecParseValidate` | `51.1 us` (`24.3 MB/s`) | **`14.9 us`** (`83.2 MB/s`) | **3.43×** | `20.9 KB / 162a` -> **`3.4 KB / 50a`** |
-| `BenchLayerUnpackZstd` | `57.7 us` (`6.1 MB/s`) | **`26.1 us`** (`13.5 MB/s`) | **2.21×** | `38.8 KB / 149a` -> **`23.2 KB / 51a`** |
-| `BenchLayerUnpackGzip` | `65.4 us` (`5.4 MB/s`) | **`36.1 us`** (`10.1 MB/s`) | **1.81×** | `37.0 KB / 146a` -> **`19.6 KB / 47a`** |
+| `BenchOciSpecParseValidate` | `18.0 us` (`69.1 MB/s`) | **`13.2 us`** (`93.9 MB/s`) | **-26.4%** | `3.5 KB / 51a` -> **`2.8 KB / 36a`** |
+| `BenchLayerUnpackZstd` | `33.8 us` (`10.4 MB/s`) | **`26.1 us`** (`13.4 MB/s`) | **-22.7%** | `23.2 KB / 51a` -> `24.8 KB / 51a` |
+| `BenchLayerUnpackGzip` | `29.2 us` (`12.5 MB/s`) | **`27.8 us`** (`13.1 MB/s`) | **-4.8%** | `19.6 KB / 47a` -> `21.1 KB / 47a` |
 
 ## 跨目标验证
 

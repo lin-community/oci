@@ -1,0 +1,470 @@
+//! Streaming RFC 8259 parsers for core OCI `config.json` sections (`root`, `process`, `mounts`).
+
+fun ParseOciRootStream(var c: OciJsonCursor) -> ?OciRoot {
+	if !c.ExpectByte(b'{') {
+		return .None
+	}
+	if c.ExpectByte(b'}') {
+		return .None
+	}
+	var hasPath = false
+	var path = ""
+	var readonly = false
+	for {
+		let rk = c.ReadStrSpan()
+		if !rk.ok || !c.ExpectByte(b':') {
+			return .None
+		}
+		if SpanEqBytes(c.bs, rk.start, rk.end, b"path") {
+			match c.ReadStr() {
+				.Some(s) => {
+					path = s
+					hasPath = true
+				}
+				.None => return .None
+			}
+		} else if SpanEqBytes(c.bs, rk.start, rk.end, b"readonly") {
+			match c.ReadBool() {
+				.Some(b) => {
+					readonly = b
+				}
+				.None => return .None
+			}
+		} else if !c.SkipValue() {
+			return .None
+		}
+		let d = c.ConsumeDelim(b'}')
+		if d == 1 {
+			continue
+		}
+		if d != 0 || !hasPath {
+			return .None
+		}
+		return .Some(OciRoot{ path: path; readonly: readonly })
+	}
+}
+
+fun ParseOciUserStream(var c: OciJsonCursor, var user: OciUser) -> Bool {
+	if !c.ExpectByte(b'{') {
+		return false
+	}
+	if c.ExpectByte(b'}') {
+		return true
+	}
+	for {
+		let uk = c.ReadStrSpan()
+		if !uk.ok || !c.ExpectByte(b':') {
+			return false
+		}
+		if SpanEqBytes(c.bs, uk.start, uk.end, b"uid") {
+			match c.ReadI64() {
+				.Some(v) => {
+					user.uid = v
+				}
+				.None => return false
+			}
+		} else if SpanEqBytes(c.bs, uk.start, uk.end, b"gid") {
+			match c.ReadI64() {
+				.Some(v) => {
+					user.gid = v
+				}
+				.None => return false
+			}
+		} else if SpanEqBytes(c.bs, uk.start, uk.end, b"additionalGids") {
+			if !c.ReadI64ListInto(user.additionalGids) {
+				return false
+			}
+		} else if !c.SkipValue() {
+			return false
+		}
+		let d = c.ConsumeDelim(b'}')
+		if d == 1 {
+			continue
+		}
+		return d == 0
+	}
+}
+
+fun ParseOciCapsStream(var c: OciJsonCursor, caps: OciCapabilities) -> Bool {
+	if !c.ExpectByte(b'{') {
+		return false
+	}
+	if c.ExpectByte(b'}') {
+		return true
+	}
+	for {
+		let ck = c.ReadStrSpan()
+		if !ck.ok || !c.ExpectByte(b':') {
+			return false
+		}
+		if SpanEqBytes(c.bs, ck.start, ck.end, b"bounding") {
+			if !c.ReadStringListInto(caps.bounding) {
+				return false
+			}
+		} else if SpanEqBytes(c.bs, ck.start, ck.end, b"effective") {
+			if !c.ReadStringListInto(caps.effective) {
+				return false
+			}
+		} else if SpanEqBytes(c.bs, ck.start, ck.end, b"inheritable") {
+			if !c.ReadStringListInto(caps.inheritable) {
+				return false
+			}
+		} else if SpanEqBytes(c.bs, ck.start, ck.end, b"permitted") {
+			if !c.ReadStringListInto(caps.permitted) {
+				return false
+			}
+		} else if SpanEqBytes(c.bs, ck.start, ck.end, b"ambient") {
+			if !c.ReadStringListInto(caps.ambient) {
+				return false
+			}
+		} else if !c.SkipValue() {
+			return false
+		}
+		let d = c.ConsumeDelim(b'}')
+		if d == 1 {
+			continue
+		}
+		return d == 0
+	}
+}
+
+fun ParseOneRlimitStream(var c: OciJsonCursor) -> ?OciRlimit {
+	if !c.ExpectByte(b'{') || c.ExpectByte(b'}') {
+		return .None
+	}
+	var hasType = false
+	var rKind = ""
+	var hard: I64 = -1
+	var soft: I64 = -1
+	for {
+		let rlk = c.ReadStrSpan()
+		if !rlk.ok || !c.ExpectByte(b':') {
+			return .None
+		}
+		if SpanEqBytes(c.bs, rlk.start, rlk.end, b"type") {
+			match c.ReadStr() {
+				.Some(s) => {
+					rKind = s
+					hasType = true
+				}
+				.None => return .None
+			}
+		} else if SpanEqBytes(c.bs, rlk.start, rlk.end, b"hard") {
+			match c.ReadI64() {
+				.Some(v) => {
+					hard = v
+				}
+				.None => return .None
+			}
+		} else if SpanEqBytes(c.bs, rlk.start, rlk.end, b"soft") {
+			match c.ReadI64() {
+				.Some(v) => {
+					soft = v
+				}
+				.None => return .None
+			}
+		} else if !c.SkipValue() {
+			return .None
+		}
+		let d = c.ConsumeDelim(b'}')
+		if d == 1 {
+			continue
+		}
+		if d != 0 || !hasType || hard < 0 || soft < 0 {
+			return .None
+		}
+		return .Some(OciRlimit{ kind: rKind; hard: hard as U64; soft: soft as U64 })
+	}
+}
+
+fun ParseOciRlimitsStream(var c: OciJsonCursor, out: List[OciRlimit]) -> Bool {
+	if !c.ExpectByte(b'[') {
+		return false
+	}
+	if c.ExpectByte(b']') {
+		return true
+	}
+	for {
+		match ParseOneRlimitStream(var c) {
+			.Some(rl) => out.Push(rl)
+			.None => return false
+		}
+		let d = c.ConsumeDelim(b']')
+		if d == 1 {
+			continue
+		}
+		return d == 0
+	}
+}
+
+fun ParseOciProcessStream(var c: OciJsonCursor) -> ?OciProcess {
+	if !c.ExpectByte(b'{') {
+		return .None
+	}
+	var terminal = false
+	var cwd = "/"
+	let args: List[String] = []
+	let env: List[String] = []
+	var noNewPriv = false
+	var user = OciUser{ uid: 0; gid: 0; additionalGids: [] }
+	let caps = OciCapabilities.Empty()
+	let rlimits: List[OciRlimit] = []
+	if c.ExpectByte(b'}') {
+		return .Some(OciProcess{
+			terminal: terminal
+			user: user
+			args: args
+			env: env
+			cwd: cwd
+			capabilities: caps
+			rlimits: rlimits
+			noNewPrivileges: noNewPriv
+		})
+	}
+	for {
+		let pk = c.ReadStrSpan()
+		if !pk.ok || !c.ExpectByte(b':') {
+			return .None
+		}
+		if SpanEqBytes(c.bs, pk.start, pk.end, b"terminal") {
+			match c.ReadBool() {
+				.Some(b) => {
+					terminal = b
+				}
+				.None => return .None
+			}
+		} else if SpanEqBytes(c.bs, pk.start, pk.end, b"cwd") {
+			match c.ReadStr() {
+				.Some(s) => {
+					cwd = s
+				}
+				.None => return .None
+			}
+		} else if SpanEqBytes(c.bs, pk.start, pk.end, b"args") {
+			if !c.ReadStringListInto(args) {
+				return .None
+			}
+		} else if SpanEqBytes(c.bs, pk.start, pk.end, b"env") {
+			if !c.ReadStringListInto(env) {
+				return .None
+			}
+		} else if SpanEqBytes(c.bs, pk.start, pk.end, b"noNewPrivileges") {
+			match c.ReadBool() {
+				.Some(b) => {
+					noNewPriv = b
+				}
+				.None => return .None
+			}
+		} else if SpanEqBytes(c.bs, pk.start, pk.end, b"user") {
+			if !ParseOciUserStream(var c, var user) {
+				return .None
+			}
+		} else if SpanEqBytes(c.bs, pk.start, pk.end, b"capabilities") {
+			if !ParseOciCapsStream(var c, caps) {
+				return .None
+			}
+		} else if SpanEqBytes(c.bs, pk.start, pk.end, b"rlimits") {
+			if !ParseOciRlimitsStream(var c, rlimits) {
+				return .None
+			}
+		} else if !c.SkipValue() {
+			return .None
+		}
+		let d = c.ConsumeDelim(b'}')
+		if d == 1 {
+			continue
+		}
+		if d != 0 {
+			return .None
+		}
+		return .Some(OciProcess{
+			terminal: terminal
+			user: user
+			args: args
+			env: env
+			cwd: cwd
+			capabilities: caps
+			rlimits: rlimits
+			noNewPrivileges: noNewPriv
+		})
+	}
+}
+
+fun ParseOneMountStream(var c: OciJsonCursor) -> ?OciMount {
+	if !c.ExpectByte(b'{') || c.ExpectByte(b'}') {
+		return .None
+	}
+	var hasDst = false
+	var dst = ""
+	var mKind = ""
+	var mSrc = ""
+	let opts: List[String] = []
+	for {
+		let mk = c.ReadStrSpan()
+		if !mk.ok || !c.ExpectByte(b':') {
+			return .None
+		}
+		if SpanEqBytes(c.bs, mk.start, mk.end, b"destination") {
+			match c.ReadStr() {
+				.Some(s) => {
+					dst = s
+					hasDst = true
+				}
+				.None => return .None
+			}
+		} else if SpanEqBytes(c.bs, mk.start, mk.end, b"type") {
+			match c.ReadStr() {
+				.Some(s) => {
+					mKind = s
+				}
+				.None => return .None
+			}
+		} else if SpanEqBytes(c.bs, mk.start, mk.end, b"source") {
+			match c.ReadStr() {
+				.Some(s) => {
+					mSrc = s
+				}
+				.None => return .None
+			}
+		} else if SpanEqBytes(c.bs, mk.start, mk.end, b"options") {
+			if !c.ReadStringListInto(opts) {
+				return .None
+			}
+		} else if !c.SkipValue() {
+			return .None
+		}
+		let d = c.ConsumeDelim(b'}')
+		if d == 1 {
+			continue
+		}
+		if d != 0 || !hasDst {
+			return .None
+		}
+		return .Some(OciMount{
+			destination: dst
+			kind: mKind
+			source: mSrc
+			options: opts
+		})
+	}
+}
+
+fun ParseOciMountsStream(var c: OciJsonCursor, out: List[OciMount]) -> Bool {
+	if !c.ExpectByte(b'[') {
+		return false
+	}
+	if c.ExpectByte(b']') {
+		return true
+	}
+	for {
+		match ParseOneMountStream(var c) {
+			.Some(m) => out.Push(m)
+			.None => return false
+		}
+		let d = c.ConsumeDelim(b']')
+		if d == 1 {
+			continue
+		}
+		return d == 0
+	}
+}
+
+fun TryParseOciConfigStreaming(jsonStr: String) -> ?OciConfig {
+	let bs = jsonStr.Bytes()
+	var c = OciJsonCursor{
+		src: jsonStr
+		bs: bs
+		pos: 0
+		n: bs.Len()
+	}
+	if !c.ExpectByte(b'{') || c.ExpectByte(b'}') {
+		return .None
+	}
+	var hasVersion = false
+	var ociVersion = ""
+	var hostname = ""
+	var rootOpt: ?OciRoot = .None
+	var procOpt: ?OciProcess = .None
+	let mounts: List[OciMount] = []
+	var linux = EmptyOciLinux()
+	let annotations: Map[String, String] = [:]
+	for {
+		let ks = c.ReadStrSpan()
+		if !ks.ok || !c.ExpectByte(b':') {
+			return .None
+		}
+		if SpanEqBytes(bs, ks.start, ks.end, b"ociVersion") {
+			match c.ReadStr() {
+				.Some(s) => {
+					ociVersion = s
+					hasVersion = true
+				}
+				.None => return .None
+			}
+		} else if SpanEqBytes(bs, ks.start, ks.end, b"hostname") {
+			match c.ReadStr() {
+				.Some(s) => {
+					hostname = s
+				}
+				.None => return .None
+			}
+		} else if SpanEqBytes(bs, ks.start, ks.end, b"root") {
+			match ParseOciRootStream(var c) {
+				.Some(r) => {
+					rootOpt = .Some(r)
+				}
+				.None => return .None
+			}
+		} else if SpanEqBytes(bs, ks.start, ks.end, b"process") {
+			match ParseOciProcessStream(var c) {
+				.Some(p) => {
+					procOpt = .Some(p)
+				}
+				.None => return .None
+			}
+		} else if SpanEqBytes(bs, ks.start, ks.end, b"mounts") {
+			if !ParseOciMountsStream(var c, mounts) {
+				return .None
+			}
+		} else if SpanEqBytes(bs, ks.start, ks.end, b"linux") {
+			if !ParseOciLinuxStream(var c, var linux) {
+				return .None
+			}
+		} else if SpanEqBytes(bs, ks.start, ks.end, b"annotations") {
+			if !c.ReadStringMapInto(annotations) {
+				return .None
+			}
+		} else if !c.SkipValue() {
+			return .None
+		}
+		let d = c.ConsumeDelim(b'}')
+		if d == 1 {
+			continue
+		}
+		if d != 0 {
+			return .None
+		}
+		break
+	}
+	c.SkipWs()
+	if c.pos != c.n || !hasVersion {
+		return .None
+	}
+	let root = match rootOpt {
+		.Some(r) => r
+		.None => return .None
+	}
+	let proc = match procOpt {
+		.Some(p) => p
+		.None => return .None
+	}
+	.Some(OciConfig{
+		ociVersion: ociVersion
+		hostname: hostname
+		root: root
+		process: proc
+		mounts: mounts
+		linux: linux
+		annotations: annotations
+	})
+}

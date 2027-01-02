@@ -5,9 +5,9 @@ version = 1
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
 requested = "version:^0.3.6"
-rev = "bf436ccde73006ebed00090c78f492d3356d4c3d"
+rev = "7e4cebec936793ce7bd23e50f97a315efac9f86a"
 pkg = "lin-community/bytes"
-version = "0.3.9"
+version = "0.3.10"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -24,9 +24,9 @@ deps = ["storage"]
 name = "gzip"
 git = "https://github.com/lin-community/gzip.git"
 requested = "version:^0.3.1"
-rev = "85c16619b4c641a76575358cae6939a332ab5ed6"
+rev = "02747adc1e38628153c3a41d5cdaecdfc1e816c0"
 pkg = "lin-community/gzip"
-version = "0.3.5"
+version = "0.3.6"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes"]
 
@@ -53,18 +53,18 @@ registry = "https://linlang-dev.github.io/packages"
 name = "pqc"
 git = "https://github.com/lin-community/pqc.git"
 requested = "version:>=0.2.0"
-rev = "0110637cbefb8baa5005529a9624f7feb5946512"
+rev = "f911911a819c7fe4b0daafbfc1167fc91168328e"
 pkg = "lin-community/pqc"
-version = "0.2.5"
+version = "0.2.6"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "s3"
 git = "https://github.com/lin-community/s3.git"
 requested = "version:^0.3.1"
-rev = "e7c1ad949c79ffac366b921993832584497e2013"
+rev = "c20b3d74df0cba0d23563eb227993648d48dd188"
 pkg = "lin-community/s3"
-version = "0.3.4"
+version = "0.3.5"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["tls"]
 
@@ -81,9 +81,9 @@ registry = "https://linlang-dev.github.io/packages"
 name = "tar"
 git = "https://github.com/lin-community/tar.git"
 requested = "version:^0.2.1"
-rev = "88028adff541ffb42822b20a89dc3ef9c4b6bd46"
+rev = "51d4f0fbc9b52adfc5f4a8787c4661e1e4222258"
 pkg = "lin-community/tar"
-version = "0.2.4"
+version = "0.2.5"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes"]
 
@@ -91,9 +91,9 @@ deps = ["bytes"]
 name = "tls"
 git = "https://github.com/lin-community/tls.git"
 requested = "version:>=0.5.0"
-rev = "6c90be2a6df6f8ea8a85ed13ee0b8308b1f0128b"
+rev = "0c4afad6ffafc5a429ea908b55f1c18a10c14178"
 pkg = "lin-community/tls"
-version = "0.5.3"
+version = "0.5.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["pqc"]
 
@@ -111,7 +111,7 @@ deps = ["fs_bare", "net_bare"]
 name = "zstd_pure"
 git = "https://github.com/lin-community/zstd-pure.git"
 requested = "version:^0.2.4"
-rev = "3b2229bae21bde83ee8d8c534c8ded864997bb4e"
+rev = "a8114ac04afb01e564f43608e2f53261c7eb05f8"
 pkg = "lin-community/zstd-pure"
-version = "0.2.8"
+version = "0.2.9"
 registry = "https://linlang-dev.github.io/packages"

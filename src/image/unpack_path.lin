@@ -1,0 +1,444 @@
+//! OCI image layer unpacker reusing `tar`, `gzip`, and `zstd-pure` with strict anti-tar-slip,
+//! anti-symlink-escape, tar/decompression-bomb caps, and OCI whiteout (`.wh.*`, `.wh..wh..opq`) support.
+
+import gzip
+import oci.spec
+import tar
+import zstd_pure
+
+/// OCI whiteout filename prefix per OCI Image Layer Spec.
+pub const WHITEOUT_PREFIX: String = ".wh."
+
+/// OCI opaque directory whiteout marker per OCI Image Layer Spec.
+pub const WHITEOUT_OPAQUE: String = ".wh..wh..opq"
+
+/// Compression codec for an OCI image layer tar archive.
+pub enum LayerCompression {
+	Raw
+	Gzip
+	Zstd
+}
+
+def LayerCompression: Eq, ToString {
+	pub fun Eq(self, other: LayerCompression) -> Bool {
+		match self {
+			.Raw => match other {
+				.Raw => true
+				_ => false
+			}
+			.Gzip => match other {
+				.Gzip => true
+				_ => false
+			}
+			.Zstd => match other {
+				.Zstd => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Raw => "raw"
+			.Gzip => "gzip"
+			.Zstd => "zstd"
+		}
+	}
+}
+
+/// Hard resource caps enforced during layer decompression and unpacking (tar/zip-bomb protection).
+pub struct UnpackLimits {
+	pub maxLayerCompressedBytes: I64
+	pub maxLayerUncompressedBytes: I64
+	pub maxTotalUncompressedBytes: I64
+	pub maxEntryCount: I64
+	pub maxFileSize: I64
+	pub maxPathLen: I64
+}
+
+def UnpackLimits {
+	/// Returns secure default unpack limits (64 MiB compressed, 128 MiB/layer, 256 MiB total, 16384 entries).
+	pub fun Default() -> UnpackLimits {
+		UnpackLimits{
+			maxLayerCompressedBytes: 64 * 1024 * 1024
+			maxLayerUncompressedBytes: 128 * 1024 * 1024
+			maxTotalUncompressedBytes: 256 * 1024 * 1024
+			maxEntryCount: 16384
+			maxFileSize: 64 * 1024 * 1024
+			maxPathLen: 4096
+		}
+	}
+}
+
+/// Kind of filesystem entry materialized inside `UnpackedRootfs`.
+pub enum UnpackedEntryKind {
+	Regular
+	Directory
+	Symlink
+}
+
+def UnpackedEntryKind: Eq, ToString {
+	pub fun Eq(self, other: UnpackedEntryKind) -> Bool {
+		match self {
+			.Regular => match other {
+				.Regular => true
+				_ => false
+			}
+			.Directory => match other {
+				.Directory => true
+				_ => false
+			}
+			.Symlink => match other {
+				.Symlink => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Regular => "regular"
+			.Directory => "directory"
+			.Symlink => "symlink"
+		}
+	}
+}
+
+/// A single verified filesystem entry in an `UnpackedRootfs`.
+pub struct UnpackedEntry {
+	pub path: String
+	pub kind: UnpackedEntryKind
+	pub mode: I64
+	pub uid: I64
+	pub gid: I64
+	pub linkTarget: String
+	pub data: List[U8]
+}
+
+/// Telemetry returned after applying a single OCI image layer.
+pub struct LayerUnpackStats {
+	pub compressedBytes: I64
+	pub uncompressedTarBytes: I64
+	pub entriesApplied: I64
+	pub whiteoutsApplied: I64
+	pub opaqueDirsCleared: I64
+}
+
+/// Detects layer compression from OCI mediaType or magic bytes (`1f 8b` gzip, `28 b5 2f fd` zstd).
+pub fun DetectLayerCompression(mediaType: String, blob: Slice[U8]) -> LayerCompression {
+	if mediaType == spec.MEDIA_TYPE_LAYER_TAR_GZIP || mediaType.EndsWith("+gzip") || mediaType.EndsWith(".gzip") {
+		return .Gzip
+	}
+	if mediaType == spec.MEDIA_TYPE_LAYER_TAR_ZSTD || mediaType.EndsWith("+zstd") || mediaType.EndsWith(".zstd") {
+		return .Zstd
+	}
+	if mediaType == spec.MEDIA_TYPE_LAYER_TAR {
+		return .Raw
+	}
+	if blob.Len() >= 2 && blob[0] == 0x1Fu8 && blob[1] == 0x8Bu8 {
+		return .Gzip
+	}
+	if blob.Len() >= 4 && blob[0] == 0x28u8 && blob[1] == 0xB5u8 && blob[2] == 0x2Fu8 && blob[3] == 0xFDu8 {
+		return .Zstd
+	}
+	.Raw
+}
+
+/// Decompresses an OCI layer payload using `gzip` or `zstd-pure` under strict output byte limits.
+pub fun DecompressLayer(
+	blob: List[U8],
+	compression: LayerCompression,
+	limits: UnpackLimits,
+) -> List[U8] ! spec.OciError {
+	if limits.maxLayerCompressedBytes > 0 && blob.Len() > limits.maxLayerCompressedBytes {
+		return .Err(spec.NewOciError(.LimitExceeded, "oci.image: compressed layer size exceeds maxLayerCompressedBytes"))
+	}
+	match compression {
+		.Raw => {
+			if limits.maxLayerUncompressedBytes > 0 && blob.Len() > limits.maxLayerUncompressedBytes {
+				return .Err(spec.NewOciError(.LimitExceeded, "oci.image: raw layer size exceeds maxLayerUncompressedBytes"))
+			}
+			.Ok(blob)
+		}
+		.Gzip => {
+			match gzip.GzipDecompressWithLimit(blob, limits.maxLayerUncompressedBytes) {
+				.Ok(raw) => .Ok(raw)
+				.Err(e) => {
+					if e.kind == .LimitExceeded {
+						return .Err(spec.NewOciError(.LimitExceeded, "oci.image: gzip bomb cap triggered: " + e.ToString()))
+					}
+					.Err(spec.NewOciError(.DecompressFailed, "oci.image: gzip decompress failed: " + e.ToString()))
+				}
+			}
+		}
+		.Zstd => {
+			match zstd_pure.DecompressWithLimit(blob, limits.maxLayerUncompressedBytes) {
+				.Ok(raw) => .Ok(raw)
+				.Err(e) => {
+					match e {
+						.OutputLimitExceeded(_, _) => .Err(spec.NewOciError(.LimitExceeded, "oci.image: zstd bomb cap triggered: " + e.ToString()))
+						_ => .Err(spec.NewOciError(.DecompressFailed, "oci.image: zstd decompress failed: " + e.ToString()))
+					}
+				}
+			}
+		}
+	}
+}
+
+/// Encodes `entries` into an uncompressed tar layer using `tar.Encode`.
+pub fun PackLayerRaw(entries: List[tar.Entry]) -> List[U8] ! spec.OciError {
+	match tar.Encode(entries) {
+		.Ok(raw) => .Ok(raw)
+		.Err(e) => .Err(spec.NewOciError(.InvalidArchive, "oci.image: tar encode failed: " + e.ToString()))
+	}
+}
+
+/// Encodes `entries` into a `.tar.gz` layer using `tar.Encode` and `gzip.GzipCompress`.
+pub fun PackLayerGzip(entries: List[tar.Entry]) -> List[U8] ! spec.OciError {
+	let raw = try PackLayerRaw(entries)
+	.Ok(gzip.GzipCompress(raw))
+}
+
+/// Encodes `entries` into a `.tar.zst` layer using `tar.Encode` and `zstd_pure.Compress`.
+pub fun PackLayerZstd(entries: List[tar.Entry]) -> List[U8] ! spec.OciError {
+	let raw = try PackLayerRaw(entries)
+	.Ok(zstd_pure.Compress(raw))
+}
+
+// --- Strict Anti-Tar-Slip & Anti-Symlink-Escape Validation ---
+
+@Inline
+@NoGC
+fun IsAsciiAlpha(b: U8) -> Bool {
+	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+}
+
+@NoGC
+fun HasForbiddenControlBytesSlice(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == 0u8 || b == b'\\' {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun HasForbiddenControlBytes(s: String) -> Bool {
+	HasForbiddenControlBytesSlice(s.Bytes())
+}
+
+fun SplitSegments(path: String) -> List[String] {
+	let segs: List[String] = []
+	var start: I64 = 0
+	var i: I64 = 0
+	for i < path.Len() {
+		if path.ByteAt(i) == b'/' {
+			if i > start {
+				segs.Push(path[start..i])
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	if start < path.Len() {
+		segs.Push(path[start..path.Len()])
+	}
+	segs
+}
+
+fun JoinSegments(segs: List[String]) -> String {
+	if segs.Len() == 0 {
+		return ""
+	}
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < segs.Len() {
+		if i > 0 {
+			sb.AppendByte(b'/')
+		}
+		sb.Append(segs[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Validates and normalizes an archive member path inside rootfs.
+/// Rejects absolute paths (`/...`), backslashes, NUL bytes, Windows drive prefixes (`C:...`),
+/// `..` traversal components, and paths exceeding `maxPathLen`.
+/// Leading `./` prefixes are stripped; returns `""` only for a harmless root directory `.` / `./`.
+pub fun ValidateAndNormalizePath(rawPath: String, isDir: Bool, maxPathLen: I64) -> String ! spec.OciError {
+	let bs = rawPath.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return .Err(spec.NewOciError(.PathTraversal, "oci.image: empty archive entry path"))
+	}
+	if maxPathLen > 0 && n > maxPathLen {
+		return .Err(spec.NewOciError(.LimitExceeded, "oci.image: archive entry path exceeds maxPathLen"))
+	}
+	if HasForbiddenControlBytesSlice(bs) {
+		return .Err(spec.NewOciError(.PathTraversal, "oci.image: path contains NUL or backslash"))
+	}
+	if bs[0] == b'/' {
+		return .Err(spec.NewOciError(.PathTraversal, "oci.image: absolute path forbidden in layer: " + rawPath))
+	}
+	if n >= 2 && IsAsciiAlpha(bs[0]) && bs[1] == b':' {
+		return .Err(spec.NewOciError(.PathTraversal, "oci.image: drive-letter path forbidden in layer: " + rawPath))
+	}
+
+	// Strip optional leading "./" prefixes used by standard tar builders.
+	var start: I64 = 0
+	for start + 1 < n && bs[start] == b'.' && bs[start + 1] == b'/' {
+		start += 2
+	}
+	if start == n || (n - start == 1 && bs[start] == b'.') {
+		if isDir {
+			return .Ok("")
+		}
+		return .Err(spec.NewOciError(.PathTraversal, "oci.image: non-directory entry cannot target root '.'"))
+	}
+
+	// Strip trailing slashes for directories; reject trailing slash on non-directories.
+	var end = n
+	var hadTrailingSlash = false
+	for end > start && bs[end - 1] == b'/' {
+		hadTrailingSlash = true
+		end -= 1
+	}
+	if hadTrailingSlash && !isDir {
+		return .Err(spec.NewOciError(.PathTraversal, "oci.image: non-directory entry ends with '/'"))
+	}
+	if end <= start {
+		return .Err(spec.NewOciError(.PathTraversal, "oci.image: empty path after normalization"))
+	}
+
+	// Single-pass segment validation (no SplitSegments/JoinSegments allocs on clean paths).
+	var hasMultiSlash = false
+	var segCount: I64 = 0
+	var segStart = start
+	var i = start
+	for i <= end {
+		if i == end || bs[i] == b'/' {
+			let segLen = i - segStart
+			if segLen == 0 {
+				hasMultiSlash = true
+			} else {
+				if (segLen == 1 && bs[segStart] == b'.') ||
+						(segLen == 2 && bs[segStart] == b'.' && bs[segStart + 1] == b'.') {
+					return .Err(spec.NewOciError(.PathTraversal, "oci.image: path traversal segment forbidden: " + rawPath))
+				}
+				if segLen >= 2 && IsAsciiAlpha(bs[segStart]) && bs[segStart + 1] == b':' {
+					return .Err(spec.NewOciError(.PathTraversal, "oci.image: drive prefix segment forbidden: " + rawPath))
+				}
+				segCount += 1
+			}
+			segStart = i + 1
+		}
+		i += 1
+	}
+	if segCount == 0 {
+		return .Err(spec.NewOciError(.PathTraversal, "oci.image: empty path segments"))
+	}
+
+	let normalized = if !hasMultiSlash {
+		if start == 0 && end == n {
+			rawPath
+		} else {
+			rawPath[start..end]
+		}
+	} else {
+		let sb = StringBuilder.WithCapacity(end - start)
+		var firstSeg = true
+		segStart = start
+		i = start
+		for i <= end {
+			if i == end || bs[i] == b'/' {
+				if i > segStart {
+					if !firstSeg {
+						sb.AppendByte(b'/')
+					}
+					sb.Append(rawPath[segStart..i])
+					firstSeg = false
+				}
+				segStart = i + 1
+			}
+			i += 1
+		}
+		sb.Build()
+	}
+	if !tar.IsSafePath(normalized) {
+		return .Err(spec.NewOciError(.PathTraversal, "oci.image: tar.IsSafePath rejected entry: " + rawPath))
+	}
+	.Ok(normalized)
+}
+
+/// Validates that a symlink/link target at normalized `entryPath` cannot escape the rootfs.
+/// Rejects empty targets, NUL/backslash, drive letters, absolute targets (`/etc/passwd`),
+/// and relative targets whose resolved depth climbs above rootfs (`../../escape`).
+pub fun ValidateLinkTarget(entryPath: String, target: String, maxPathLen: I64) -> String ! spec.OciError {
+	if target.Len() == 0 {
+		return .Err(spec.NewOciError(.SymlinkEscape, "oci.image: empty symlink target"))
+	}
+	if maxPathLen > 0 && target.Len() > maxPathLen {
+		return .Err(spec.NewOciError(.LimitExceeded, "oci.image: symlink target exceeds maxPathLen"))
+	}
+	if HasForbiddenControlBytes(target) {
+		return .Err(spec.NewOciError(.SymlinkEscape, "oci.image: symlink target contains NUL or backslash"))
+	}
+	if target.ByteAt(0) == b'/' {
+		return .Err(spec.NewOciError(.SymlinkEscape, "oci.image: absolute symlink target escapes rootfs: " + target))
+	}
+	if target.Len() >= 2 && IsAsciiAlpha(target.ByteAt(0)) && target.ByteAt(1) == b':' {
+		return .Err(spec.NewOciError(.SymlinkEscape, "oci.image: drive-letter symlink target forbidden: " + target))
+	}
+
+	// Start resolution at parent directory of `entryPath`.
+	let entrySegs = SplitSegments(entryPath)
+	let stack: List[String] = []
+	var i: I64 = 0
+	for i + 1 < entrySegs.Len() {
+		stack.Push(entrySegs[i])
+		i += 1
+	}
+
+	let targetSegs = SplitSegments(target)
+	i = 0
+	for i < targetSegs.Len() {
+		let seg = targetSegs[i]
+		if seg == "." {
+			i += 1
+			continue
+		}
+		if seg == ".." {
+			if stack.Len() == 0 {
+				return .Err(spec.NewOciError(
+					.SymlinkEscape,
+					"oci.image: relative symlink target escapes rootfs: " + entryPath + " -> " + target,
+				))
+			}
+			_ = stack.Pop()
+		} else {
+			stack.Push(seg)
+		}
+		i += 1
+	}
+	.Ok(JoinSegments(stack))
+}
+
+fun SplitParentAndBase(normPath: String) -> struct(String, String) {
+	var lastSlash: I64 = -1
+	var i: I64 = 0
+	for i < normPath.Len() {
+		if normPath.ByteAt(i) == b'/' {
+			lastSlash = i
+		}
+		i += 1
+	}
+	if lastSlash < 0 {
+		return .("", normPath)
+	}
+	.(normPath[0..lastSlash], normPath[lastSlash + 1..normPath.Len()])
+}

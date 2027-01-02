@@ -1,0 +1,383 @@
+//! Zero-DOM streaming RFC 8259 JSON cursor and primitive scanners for OCI `config.json`.
+
+struct OciJsonCursor {
+	src: String
+	bs: Slice[U8]
+	pos: I64
+	n: I64
+}
+
+@Inline
+@NoGC
+fun IsOciJsonWs(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+@NoGC
+fun SkipOciWs(bs: Slice[U8], pos: I64, n: I64) -> I64 {
+	var p = pos
+	for p < n && IsOciJsonWs(bs[p]) {
+		p += 1
+	}
+	p
+}
+
+@NoGC
+fun SpanEqBytes(bs: Slice[U8], start: I64, end: I64, lit: Slice[U8]) -> Bool {
+	let n = end - start
+	if n != lit.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		if bs[start + i] != lit[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+struct JsonSpan {
+	start: I64
+	end: I64
+	ok: Bool
+}
+
+/// Scans a JSON string containing no backslash escapes or raw control bytes.
+@NoGC
+fun ScanSimpleJsonStr(bs: Slice[U8], pos: I64, n: I64) -> JsonSpan {
+	if pos >= n || bs[pos] != b'"' {
+		return JsonSpan{ start: 0; end: 0; ok: false }
+	}
+	let start = pos + 1
+	var p = start
+	for p < n {
+		let b = bs[p]
+		if b == b'"' {
+			return JsonSpan{ start: start; end: p; ok: true }
+		}
+		if b == b'\\' || b < 0x20u8 {
+			return JsonSpan{ start: 0; end: 0; ok: false }
+		}
+		p += 1
+	}
+	JsonSpan{ start: 0; end: 0; ok: false }
+}
+
+struct JsonIntScan {
+	val: I64
+	nextPos: I64
+	ok: Bool
+}
+
+@NoGC
+fun ScanJsonI64(bs: Slice[U8], pos: I64, n: I64) -> JsonIntScan {
+	if pos >= n {
+		return JsonIntScan{ val: 0; nextPos: pos; ok: false }
+	}
+	var p = pos
+	var neg = false
+	if bs[p] == b'-' {
+		neg = true
+		p += 1
+	}
+	if p >= n || bs[p] < b'0' || bs[p] > b'9' {
+		return JsonIntScan{ val: 0; nextPos: pos; ok: false }
+	}
+	if bs[p] == b'0' && p + 1 < n && bs[p + 1] >= b'0' && bs[p + 1] <= b'9' {
+		return JsonIntScan{ val: 0; nextPos: pos; ok: false }
+	}
+	var acc: I64 = 0
+	for p < n {
+		let b = bs[p]
+		if b < b'0' || b > b'9' {
+			break
+		}
+		let d = (b - b'0') as I64
+		if acc > (9223372036854775807 - d) / 10 {
+			return JsonIntScan{ val: 0; nextPos: pos; ok: false }
+		}
+		acc = acc * 10 + d
+		p += 1
+	}
+	if p < n && (bs[p] == b'.' || bs[p] == b'e' || bs[p] == b'E') {
+		return JsonIntScan{ val: 0; nextPos: pos; ok: false }
+	}
+	let res = if neg { -acc } else { acc }
+	JsonIntScan{ val: res; nextPos: p; ok: true }
+}
+
+@NoGC
+fun SkipSimpleJsonVal(bs: Slice[U8], pos: I64, n: I64, depth: I64) -> I64 {
+	if depth > 64 {
+		return -1
+	}
+	let p = SkipOciWs(bs, pos, n)
+	if p >= n {
+		return -1
+	}
+	let b = bs[p]
+	if b == b'"' {
+		let sr = ScanSimpleJsonStr(bs, p, n)
+		return if sr.ok { sr.end + 1 } else { -1 }
+	}
+	if b == b'{' {
+		var cur = SkipOciWs(bs, p + 1, n)
+		if cur < n && bs[cur] == b'}' {
+			return cur + 1
+		}
+		for {
+			let ks = ScanSimpleJsonStr(bs, cur, n)
+			if !ks.ok {
+				return -1
+			}
+			cur = SkipOciWs(bs, ks.end + 1, n)
+			if cur >= n || bs[cur] != b':' {
+				return -1
+			}
+			cur = SkipSimpleJsonVal(bs, cur + 1, n, depth + 1)
+			if cur < 0 {
+				return -1
+			}
+			cur = SkipOciWs(bs, cur, n)
+			if cur >= n {
+				return -1
+			}
+			if bs[cur] == b',' {
+				cur = SkipOciWs(bs, cur + 1, n)
+				continue
+			}
+			if bs[cur] == b'}' {
+				return cur + 1
+			}
+			return -1
+		}
+	}
+	if b == b'[' {
+		var cur = SkipOciWs(bs, p + 1, n)
+		if cur < n && bs[cur] == b']' {
+			return cur + 1
+		}
+		for {
+			cur = SkipSimpleJsonVal(bs, cur, n, depth + 1)
+			if cur < 0 {
+				return -1
+			}
+			cur = SkipOciWs(bs, cur, n)
+			if cur >= n {
+				return -1
+			}
+			if bs[cur] == b',' {
+				cur = SkipOciWs(bs, cur + 1, n)
+				continue
+			}
+			if bs[cur] == b']' {
+				return cur + 1
+			}
+			return -1
+		}
+	}
+	if b == b't' {
+		if p + 4 <= n && bs[p + 1] == b'r' && bs[p + 2] == b'u' && bs[p + 3] == b'e' {
+			return p + 4
+		}
+		return -1
+	}
+	if b == b'f' {
+		if p + 5 <= n && bs[p + 1] == b'a' && bs[p + 2] == b'l' && bs[p + 3] == b's' && bs[p + 4] == b'e' {
+			return p + 5
+		}
+		return -1
+	}
+	if b == b'n' {
+		if p + 4 <= n && bs[p + 1] == b'u' && bs[p + 2] == b'l' && bs[p + 3] == b'l' {
+			return p + 4
+		}
+		return -1
+	}
+	if b == b'-' || (b >= b'0' && b <= b'9') {
+		let ir = ScanJsonI64(bs, p, n)
+		return if ir.ok { ir.nextPos } else { -1 }
+	}
+	-1
+}
+
+def OciJsonCursor {
+	@Inline
+	fun SkipWs(var self) {
+		self.pos = SkipOciWs(self.bs, self.pos, self.n)
+	}
+
+	@Inline
+	fun ExpectByte(var self, ch: U8) -> Bool {
+		self.SkipWs()
+		if self.pos < self.n && self.bs[self.pos] == ch {
+			self.pos += 1
+			return true
+		}
+		false
+	}
+
+	/// Consumes `,` (returns `1`), `closeByte` (returns `0`), or fails (returns `-1`).
+	@Inline
+	fun ConsumeDelim(var self, closeByte: U8) -> I64 {
+		self.SkipWs()
+		if self.pos >= self.n {
+			return -1
+		}
+		let ch = self.bs[self.pos]
+		if ch == b',' {
+			self.pos += 1
+			return 1
+		}
+		if ch == closeByte {
+			self.pos += 1
+			return 0
+		}
+		-1
+	}
+
+	fun ReadStrSpan(var self) -> JsonSpan {
+		self.SkipWs()
+		let sr = ScanSimpleJsonStr(self.bs, self.pos, self.n)
+		if sr.ok {
+			self.pos = sr.end + 1
+		}
+		sr
+	}
+
+	fun ReadStr(var self) -> ?String {
+		let sr = self.ReadStrSpan()
+		if !sr.ok {
+			return .None
+		}
+		.Some(self.src[sr.start..sr.end])
+	}
+
+	fun ReadBool(var self) -> ?Bool {
+		self.SkipWs()
+		if self.pos + 4 <= self.n && self.bs[self.pos] == b't' &&
+				self.bs[self.pos + 1] == b'r' && self.bs[self.pos + 2] == b'u' &&
+				self.bs[self.pos + 3] == b'e' {
+			self.pos += 4
+			return .Some(true)
+		}
+		if self.pos + 5 <= self.n && self.bs[self.pos] == b'f' &&
+				self.bs[self.pos + 1] == b'a' && self.bs[self.pos + 2] == b'l' &&
+				self.bs[self.pos + 3] == b's' && self.bs[self.pos + 4] == b'e' {
+			self.pos += 5
+			return .Some(false)
+		}
+		.None
+	}
+
+	fun ReadI64(var self) -> ?I64 {
+		self.SkipWs()
+		let ir = ScanJsonI64(self.bs, self.pos, self.n)
+		if !ir.ok {
+			return .None
+		}
+		self.pos = ir.nextPos
+		.Some(ir.val)
+	}
+
+	fun ReadNull(var self) -> Bool {
+		self.SkipWs()
+		if self.pos + 4 <= self.n && self.bs[self.pos] == b'n' &&
+				self.bs[self.pos + 1] == b'u' && self.bs[self.pos + 2] == b'l' &&
+				self.bs[self.pos + 3] == b'l' {
+			self.pos += 4
+			return true
+		}
+		false
+	}
+
+	fun SkipValue(var self) -> Bool {
+		let nextPos = SkipSimpleJsonVal(self.bs, self.pos, self.n, 1)
+		if nextPos < 0 {
+			return false
+		}
+		self.pos = nextPos
+		true
+	}
+
+	fun ReadStringListInto(var self, out: List[String]) -> Bool {
+		out.Clear()
+		if self.ReadNull() {
+			return true
+		}
+		if !self.ExpectByte(b'[') {
+			return false
+		}
+		if self.ExpectByte(b']') {
+			return true
+		}
+		for {
+			match self.ReadStr() {
+				.Some(v) => out.Push(v)
+				.None => return false
+			}
+			let d = self.ConsumeDelim(b']')
+			if d == 1 {
+				continue
+			}
+			return d == 0
+		}
+	}
+
+	fun ReadI64ListInto(var self, out: List[I64]) -> Bool {
+		out.Clear()
+		if self.ReadNull() {
+			return true
+		}
+		if !self.ExpectByte(b'[') {
+			return false
+		}
+		if self.ExpectByte(b']') {
+			return true
+		}
+		for {
+			match self.ReadI64() {
+				.Some(v) => out.Push(v)
+				.None => return false
+			}
+			let d = self.ConsumeDelim(b']')
+			if d == 1 {
+				continue
+			}
+			return d == 0
+		}
+	}
+
+	fun ReadStringMapInto(var self, out: Map[String, String]) -> Bool {
+		if self.ReadNull() {
+			return true
+		}
+		if !self.ExpectByte(b'{') {
+			return false
+		}
+		if self.ExpectByte(b'}') {
+			return true
+		}
+		for {
+			let k = match self.ReadStr() {
+				.Some(v) => v
+				.None => return false
+			}
+			if !self.ExpectByte(b':') {
+				return false
+			}
+			let val = match self.ReadStr() {
+				.Some(v) => v
+				.None => return false
+			}
+			out.Set(k, val)
+			let d = self.ConsumeDelim(b'}')
+			if d == 1 {
+				continue
+			}
+			return d == 0
+		}
+	}
+}
